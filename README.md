@@ -342,3 +342,9 @@ cd app && ./scripts/test.sh
 Ashborn additions and modifications are licensed under the **Apache License 2.0** — see [LICENSE-APACHE](LICENSE-APACHE) and [NOTICE](NOTICE).
 
 The upstream base from [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) remains licensed under the **MIT License** — see [LICENSE](LICENSE) (`Copyright (c) 2026 Freefall contributors`). Optional pointer lane supports [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) (Apache 2.0, run separately).
+
+---
+
+<p align="center">
+  Made with ❤️ by <b>Aditya Anand</b>, <a href="https://github.com/walidboulanouar/freefall">Freefall</a>, and contributors.
+</p>
