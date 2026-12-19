@@ -45,6 +45,47 @@ $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
 $Out = Join-Path $Here "out"
 $Stage = Join-Path $Out "stage"
 
+function Get-PythonMinor([string] $Exe, [string[]] $PrefixArgs = @()) {
+  try {
+    $out = & $Exe @PrefixArgs -I -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) { return $out.Trim() }
+  } catch {}
+  return $null
+}
+
+function Resolve-HostPython([string] $Requested, [bool] $Explicit, [string] $WantMinor) {
+  $minor = Get-PythonMinor $Requested
+  if ($Explicit) {
+    if (-not $minor) { throw "cannot run the host Python '$Requested'" }
+    if ($minor -ne $WantMinor) { throw "the host Python is $minor; it must be $WantMinor, like the embeddable Python" }
+    return $Requested
+  }
+  if ($minor -eq $WantMinor) { return $Requested }
+  $pyTag = "python$WantMinor"
+  if ((Get-PythonMinor $pyTag) -eq $WantMinor) { return $pyTag }
+  if (Get-Command "py" -ErrorAction SilentlyContinue) {
+    $exe = & py "-$WantMinor" -c "import sys; print(sys.executable)" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe.Trim()) -and (Get-PythonMinor $exe.Trim()) -eq $WantMinor) {
+      return $exe.Trim()
+    }
+  }
+  if (Get-Command "uv" -ErrorAction SilentlyContinue) {
+    $exe = & uv python find $WantMinor 2>$null
+    if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe.Trim()) -and (Get-PythonMinor $exe.Trim()) -eq $WantMinor) {
+      return $exe.Trim()
+    }
+  }
+  $localPy = Join-Path $env:LOCALAPPDATA ("Programs\Python\Python" + ($WantMinor -replace '\.', '') + "\python.exe")
+  if ((Test-Path -LiteralPath $localPy) -and (Get-PythonMinor $localPy) -eq $WantMinor) {
+    return $localPy
+  }
+  $found = if ($minor) { "host '$Requested' is $minor" } else { "cannot run '$Requested'" }
+  throw "no Python $WantMinor found ($found); it must be $WantMinor, like the embeddable Python. Pass -HostPython or install Python $WantMinor."
+}
+
+$Want = ($PythonVersion -split '\.')[0..1] -join '.'
+$HostPython = Resolve-HostPython -Requested $HostPython -Explicit $PSBoundParameters.ContainsKey("HostPython") -WantMinor $Want
+
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
@@ -56,15 +97,62 @@ Write-Host "1/4 client (release)"
 # start there. The CI runners have it installed, so only the import check
 # below catches that.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "clients\target" }
+$CargoExe = "cargo"
+$CargoPrefix = @()
+$CargoTargetArgs = @()
+$BuiltExe = Join-Path $TargetDir "release\freefall-windows.exe"
+
+if (-not $env:RUSTUP_TOOLCHAIN -and (Get-Command "rustup" -ErrorAction SilentlyContinue)) {
+  $active = (& rustup show active-toolchain 2>$null | Out-String)
+  $hasLink = $null -ne (Get-Command "link.exe" -ErrorAction SilentlyContinue)
+  if (-not $hasLink) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+      $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+      if ($LASTEXITCODE -eq 0 -and $vsPath) {
+        $vcvars = Join-Path $vsPath.Trim() "VC\Auxiliary\Build\vcvars64.bat"
+        if (Test-Path -LiteralPath $vcvars) {
+          foreach ($line in (& cmd.exe /d /c "`"$vcvars`" >nul && set")) {
+            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+          }
+          $hasLink = $null -ne (Get-Command "link.exe" -ErrorAction SilentlyContinue)
+        }
+      }
+    }
+  }
+  if ($active -match 'x86_64-pc-windows-msvc' -and -not $hasLink) {
+    $toolchains = @(& rustup toolchain list 2>$null | ForEach-Object { ($_ -split '\s+')[0] })
+    $gnuToolchain = $toolchains | Where-Object { $_ -like 'stable-x86_64-pc-windows-gnu*' } | Select-Object -First 1
+    if (-not $gnuToolchain) {
+      $gnuToolchain = $toolchains | Where-Object { $_ -like '*-x86_64-pc-windows-gnu*' } | Select-Object -First 1
+    }
+    if ($gnuToolchain) {
+      Write-Host "    MSVC linker link.exe not found; using Rust toolchain $gnuToolchain"
+      $CargoExe = "rustup"
+      $CargoPrefix = @("run", $gnuToolchain, "cargo")
+    } else {
+      $targets = @(& rustup target list --installed 2>$null)
+      if ($targets -contains "x86_64-pc-windows-gnu") {
+        Write-Host "    MSVC linker link.exe not found; using target x86_64-pc-windows-gnu"
+        $CargoTargetArgs = @("--target", "x86_64-pc-windows-gnu")
+        $BuiltExe = Join-Path $TargetDir "x86_64-pc-windows-gnu\release\freefall-windows.exe"
+      } else {
+        throw "MSVC linker link.exe was not found and no x86_64-pc-windows-gnu toolchain/target is installed. Install Visual Studio C++ Build Tools or run: rustup toolchain install stable-x86_64-pc-windows-gnu"
+      }
+    }
+  }
+}
+
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
+  & $CargoExe @CargoPrefix build --locked --release @CargoTargetArgs --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+Copy-Item -LiteralPath $BuiltExe -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 
@@ -100,12 +188,17 @@ $PsfThumbprints = @(
   "36168EE17C1A240517388540C903BB6717DD2563"   # libffi-8.dll
 )
 # Microsoft's signer for the runtime DLLs, as exact (thumbprint, name) pairs.
-# The file's own signature is "Microsoft Windows Software Compatibility
-# Publisher". Windows ships the same runtime DLLs, and on a Windows runner
-# Get-AuthenticodeSignature reported the system catalog's "Microsoft Windows"
-# signature for vcruntime140_1.dll instead. Either one is accepted.
+# The file's own embedded signature is "Microsoft Windows Software
+# Compatibility Publisher" (2650247AC56048BC7928663C02733D25898A1D6E). Windows
+# ships the same runtime DLLs, and Get-AuthenticodeSignature can report the
+# Windows system catalog's "Microsoft Windows" signature instead; its leaf
+# certificate rotates with Windows updates, so when the catalog signature is
+# a valid Microsoft Windows OS binary we also verify the file's own embedded
+# Microsoft signer certificate against $MsEmbeddedThumbprint.
+$MsEmbeddedThumbprint = "2650247AC56048BC7928663C02733D25898A1D6E"
+$MsEmbeddedName = "Microsoft Windows Software Compatibility Publisher"
 $MsSigners = @{
-  "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
+  $MsEmbeddedThumbprint = $MsEmbeddedName
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
@@ -121,6 +214,12 @@ foreach ($f in $PyBinaries) {
   $thumb = if ($cert) { $cert.Thumbprint.ToUpperInvariant() } else { "" }
   if ($MsFiles -ccontains $f.Name -and (Get-FullDir $f.DirectoryName) -eq $PyDirFull) {
     $ok = $sig.Status -eq "Valid" -and $MsSigners.ContainsKey($thumb) -and $cn -ceq $MsSigners[$thumb]
+    if (-not $ok -and $sig.Status -eq "Valid" -and $sig.SignatureType -eq "Catalog" -and $sig.IsOSBinary -and $cn -ceq "Microsoft Windows" -and $cert.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)') {
+      try {
+        $embedded = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($f.FullName))
+        $ok = ($embedded.Thumbprint.ToUpperInvariant() -ceq $MsEmbeddedThumbprint) -and ($embedded.GetNameInfo($SimpleName, $false) -ceq $MsEmbeddedName)
+      } catch {}
+    }
   } else {
     $ok = $sig.Status -eq "Valid" -and $cn -ceq $PsfName -and $PsfThumbprints -ccontains $thumb
   }
@@ -144,10 +243,6 @@ $SitePackages = Join-Path $PyDir "Lib\site-packages"
 New-Item -ItemType Directory -Force -Path $SitePackages | Out-Null
 
 Write-Host "3/4 brain and its hash-locked dependencies (wheels only)"
-$Want = ($PythonVersion -split '\.')[0..1] -join '.'
-$HostMinor = (& $HostPython -c "import sys; print('%d.%d' % sys.version_info[:2])").Trim()
-if ($LASTEXITCODE -ne 0) { throw "cannot run the host Python '$HostPython'" }
-if ($HostMinor -ne $Want) { throw "the host Python is $HostMinor; it must be $Want, like the embeddable Python" }
 # As the macOS DMG build does (scripts/dmg_brain.py): every dependency is an
 # exact pin in pyproject.toml, installed from scripts/brain-lock-windows.txt
 # with --require-hashes --no-deps from PyPI only, with no pip config file and
@@ -180,8 +275,19 @@ $Report = Join-Path $Out "pip-report.json"
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
 & $HostPython -I $LockTool check-report --target windows --report $Report
 if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
-& $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
+$BuildProject = Join-Path $Out "project"
+if (Test-Path -LiteralPath $BuildProject) { Remove-Item -LiteralPath $BuildProject -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $BuildProject | Out-Null
+Copy-Item -LiteralPath (Join-Path $Root "src") -Destination (Join-Path $BuildProject "src") -Recurse
+Get-ChildItem -LiteralPath (Join-Path $BuildProject "src") -Recurse -Force | Where-Object {
+  $_.Name -eq "__pycache__" -or $_.Extension -eq ".pyc" -or $_.Name -like "*.egg-info"
+} | Remove-Item -Recurse -Force
+foreach ($Meta in @("pyproject.toml", "README.md", "LICENSE")) {
+  Copy-Item -LiteralPath (Join-Path $Root $Meta) -Destination (Join-Path $BuildProject $Meta)
+}
+& $Pip @Common --target $SitePackages --no-build-isolation --no-index $BuildProject
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
+Remove-Item -LiteralPath $BuildProject -Recurse -Force
 Remove-Item -LiteralPath $BuildVenv -Recurse -Force
 # Strip this machine's paths, as the macOS DMG build does:
 # - direct_url.json records the checkout this was installed from (file:///...);
