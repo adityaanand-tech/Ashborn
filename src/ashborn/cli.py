@@ -1580,7 +1580,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr = sub.add_parser("transcribe", help="transcribe a 16-bit PCM WAV file using the configured STT")
     tr.add_argument("wav", help="path to a 16-bit PCM WAV file")
     tr.add_argument("--config", help="TOML config path")
-    tr.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or gemini:gemini-2.5-flash")
+    tr.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or gemini:gemini-3.5-flash-lite")
     tr.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     tr.set_defaults(func=cmd_transcribe)
     from .update import add_parser as add_update_parser
@@ -1936,6 +1936,8 @@ def cmd_mcp(args):
 
 
 def cmd_transcribe(args) -> int:
+    import httpx
+
     from .audio.sources import read_wav
     from .audio.stt import MissingSTTKey, SpeechOff, make_stt, missing_key
 
@@ -1950,7 +1952,7 @@ def cmd_transcribe(args) -> int:
         if missing_key(stt):
             raise MissingSTTKey(stt.name)
         text = asyncio.run(stt.transcribe(pcm, rate))
-    except (MissingSTTKey, SpeechOff, ValueError, OSError, RuntimeError) as exc:
+    except (MissingSTTKey, SpeechOff, ValueError, OSError, RuntimeError, httpx.HTTPError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(text.strip())

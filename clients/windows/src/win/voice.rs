@@ -293,7 +293,7 @@ fn record_loop(
             std::thread::sleep(Duration::from_millis(12));
             continue;
         }
-        let n = (h.bytes_recorded as usize).min(BUF_LEN);
+        let n = (h.bytes_recorded as usize).min(BUF_LEN) & !1;
         if n > 0 {
             let chunk = &backing[idx][..n];
             let rms = chunk_rms(chunk);
@@ -323,7 +323,7 @@ fn record_loop(
     }
     // Collect any remaining partially filled buffers returned by waveInReset.
     for (i, h) in hdrs.iter_mut().enumerate() {
-        let n = (h.bytes_recorded as usize).min(BUF_LEN);
+        let n = (h.bytes_recorded as usize).min(BUF_LEN) & !1;
         if n > 0
             && let Ok(mut out) = pcm.lock()
         {
@@ -367,7 +367,6 @@ pub fn pick_stt_spec(
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(String, Option<(&'static str, String)>)> {
     let trimmed = api_key.trim();
-    let has_env = |name: &str| env_lookup(name).is_some_and(|v| !v.trim().is_empty());
 
     if let Some(stt) = env_lookup("ASHBORN_STT")
         && !stt.trim().is_empty()
@@ -382,21 +381,30 @@ pub fn pick_stt_spec(
     }
     if provider_spec.starts_with("gemini:") && !trimmed.is_empty() {
         return Some((
-            "gemini:gemini-2.5-flash".into(),
+            "gemini:gemini-3.5-flash-lite".into(),
             Some(("GEMINI_API_KEY", trimmed.to_string())),
         ));
     }
-    if has_env("OPENAI_API_KEY") {
-        return Some(("openai:gpt-4o-mini-transcribe".into(), None));
+    if let Some(v) = env_lookup("OPENAI_API_KEY").filter(|s| !s.trim().is_empty()) {
+        return Some((
+            "openai:gpt-4o-mini-transcribe".into(),
+            Some(("OPENAI_API_KEY", v.trim().to_string())),
+        ));
     }
-    if has_env("GEMINI_API_KEY") {
-        return Some(("gemini:gemini-2.5-flash".into(), None));
+    if let Some(v) = env_lookup("GEMINI_API_KEY").filter(|s| !s.trim().is_empty()) {
+        return Some((
+            "gemini:gemini-3.5-flash-lite".into(),
+            Some(("GEMINI_API_KEY", v.trim().to_string())),
+        ));
     }
-    if has_env("GROQ_API_KEY") {
-        return Some(("groq:whisper-large-v3-turbo".into(), None));
+    if let Some(v) = env_lookup("GROQ_API_KEY").filter(|s| !s.trim().is_empty()) {
+        return Some((
+            "groq:whisper-large-v3-turbo".into(),
+            Some(("GROQ_API_KEY", v.trim().to_string())),
+        ));
     }
-    if has_env("DEEPSEEK_API_KEY") {
-        return Some(("deepseek:asr".into(), None));
+    if let Some(v) = env_lookup("DEEPSEEK_API_KEY").filter(|s| !s.trim().is_empty()) {
+        return Some(("deepseek:asr".into(), Some(("DEEPSEEK_API_KEY", v.trim().to_string()))));
     }
     if provider_spec == "fake:demo" {
         return Some(("fake:Open notepad and show a dry run".into(), None));
@@ -404,7 +412,8 @@ pub fn pick_stt_spec(
     None
 }
 
-/// Transcribe a WAV file via bundled Python (`ashborn.cli transcribe`), falling back to `python` on PATH.
+/// Transcribe a WAV file via bundled Python (`ashborn.cli transcribe`), falling back to a
+/// local `.venv\Scripts\python.exe` or `python` on PATH.
 pub fn transcribe_wav(
     exe: &Path,
     wav_path: &Path,
@@ -412,9 +421,17 @@ pub fn transcribe_wav(
     env_kv: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let bundled = brain::bundled_python(exe);
+    let dev_venv = std::env::current_dir()
+        .ok()
+        .map(|d| d.join(".venv").join("Scripts").join("python.exe"))
+        .filter(|p| p.is_file());
     let mut cmd = if let Some(py) = bundled {
         let mut c = Command::new(py);
         c.args(["-I", "-B", "-m", "ashborn.cli"]);
+        c
+    } else if let Some(py) = dev_venv {
+        let mut c = Command::new(py);
+        c.args(["-m", "ashborn.cli"]);
         c
     } else {
         let mut c = Command::new("python");
@@ -433,6 +450,8 @@ pub fn transcribe_wav(
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
             format!("transcription exited with {}", out.status)
+        } else if err.contains("No module named ashborn") {
+            "Bundled speech runtime not found. Launch the installed Ashborn app or run from the repo checkout.".into()
         } else {
             err
         });
@@ -465,12 +484,18 @@ pub fn trim_silence(pcm_le: &[u8], sample_rate: u32) -> Vec<u8> {
     let mut sorted = rms.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let noise_floor = sorted[sorted.len() / 5];
-    let threshold = (noise_floor * 3.0).max(0.008);
+    let threshold = (noise_floor * 3.0).max(0.003);
 
     let first = rms.iter().position(|&v| v >= threshold);
     let last = rms.iter().rposition(|&v| v >= threshold);
     let (Some(start_f), Some(end_f)) = (first, last) else {
-        return Vec::new();
+        // Keep quiet real audio (e.g. unboosted laptop mics) instead of dropping it.
+        let peak = pcm_le
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        return if peak >= 120 { pcm_le.to_vec() } else { Vec::new() };
     };
 
     let lead_frames = 13; // ~260 ms
@@ -679,6 +704,15 @@ mod tests {
         assert_eq!(spec, "openai:gpt-4o-mini-transcribe");
         assert_eq!(kv, Some(("OPENAI_API_KEY", "sk-test".into())));
 
+        let (spec_g, kv_g) = pick_stt_spec("gemini:gemini-3.5-flash-lite", "gm-test", &none).unwrap();
+        assert_eq!(spec_g, "gemini:gemini-3.5-flash-lite");
+        assert_eq!(kv_g, Some(("GEMINI_API_KEY", "gm-test".into())));
+
+        let fallback_env = |k: &str| (k == "GEMINI_API_KEY").then(|| "gm-saved".into());
+        let (spec_fb, kv_fb) = pick_stt_spec("openrouter:anthropic/claude-haiku-5.5", "", &fallback_env).unwrap();
+        assert_eq!(spec_fb, "gemini:gemini-3.5-flash-lite");
+        assert_eq!(kv_fb, Some(("GEMINI_API_KEY", "gm-saved".into())));
+
         let (spec2, _) = pick_stt_spec("fake:demo", "", &none).unwrap();
         assert!(spec2.starts_with("fake:"));
 
@@ -709,6 +743,14 @@ mod tests {
 
         let silent = vec![0u8; 40 * frame_samples * 2];
         assert!(trim_silence(&silent, SAMPLE_RATE).is_empty());
+
+        // Quiet unboosted laptop mic signal (peak 180) must be preserved, not dropped.
+        let mut quiet = Vec::with_capacity(40 * frame_samples * 2);
+        for i in 0..(40 * frame_samples) {
+            let val: i16 = if i % 2 == 0 { 180 } else { -180 };
+            quiet.extend_from_slice(&val.to_le_bytes());
+        }
+        assert!(!trim_silence(&quiet, SAMPLE_RATE).is_empty());
     }
 
     #[test]

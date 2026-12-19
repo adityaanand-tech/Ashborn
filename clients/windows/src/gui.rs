@@ -257,8 +257,8 @@ const PROVIDERS: &[ProviderPreset] = &[
         key_env: Some("ANTHROPIC_API_KEY"),
     },
     ProviderPreset {
-        label: "Google Gemini (2.5 Flash)",
-        spec: "gemini:gemini-2.5-flash",
+        label: "Google Gemini (3.5 Flash Lite)",
+        spec: "gemini:gemini-3.5-flash-lite",
         key_env: Some("GEMINI_API_KEY"),
     },
     ProviderPreset {
@@ -523,7 +523,13 @@ fn provider_idx_from_spec(spec: &str) -> Option<usize> {
     if trimmed.is_empty() {
         return None;
     }
-    PROVIDERS.iter().position(|p| p.spec == trimmed)
+    // Migrate retired Gemini 2.5 Flash saved specs automatically.
+    let target = if trimmed == "gemini:gemini-2.5-flash" {
+        "gemini:gemini-3.5-flash-lite"
+    } else {
+        trimmed
+    };
+    PROVIDERS.iter().position(|p| p.spec == target)
 }
 
 fn window_dpi(hwnd: HWND) -> u32 {
@@ -1324,23 +1330,34 @@ fn on_apply_provider(c: &Controls) {
 fn on_mic(c: &Controls) {
     let prov_idx = unsafe { SendMessageW(c.prov_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     let provider_spec = PROVIDERS.get(prov_idx).map(|p| p.spec).unwrap_or("");
-    let api_key = get_text(c.key_edit);
+    let mut api_key = get_text(c.key_edit);
+    let saved_lookup = |k: &str| {
+        std::env::var(k).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
+            c.shared
+                .settings
+                .lock()
+                .ok()
+                .and_then(|s| s.key_for(k).map(str::to_string))
+        })
+    };
 
     if c.shared.listening.load(Ordering::Relaxed) {
         c.shared.listening.store(false, Ordering::Relaxed);
         let recorder = c.shared.recorder.lock().ok().and_then(|mut g| g.take());
         unsafe {
+            let _ = KillTimer(Some(c.hwnd), TIMER_MIC);
             let _ = EnableWindow(c.mic_btn, false);
             let _ = InvalidateRect(Some(c.mic_btn), None, false);
         }
         let Some(rec) = recorder else {
+            win::settings::zeroize_string(&mut api_key);
             unsafe {
                 let _ = EnableWindow(c.mic_btn, true);
             }
             return;
         };
-        let env_lookup = |k: &str| std::env::var(k).ok();
-        let stt_choice = win::voice::pick_stt_spec(provider_spec, &api_key, &env_lookup);
+        let stt_choice = win::voice::pick_stt_spec(provider_spec, &api_key, &saved_lookup);
+        win::settings::zeroize_string(&mut api_key);
         let hwnd_raw = c.hwnd.0 as isize;
         let shared = Arc::clone(&c.shared);
         post(
@@ -1380,6 +1397,7 @@ fn on_mic(c: &Controls) {
                 }
                 Err(e) => {
                     post(hwnd_raw, &shared, UiUpdate::Log(format!("voice: {e}")));
+                    post(hwnd_raw, &shared, UiUpdate::Answer(format!("Voice error: {e}")));
                     post(hwnd_raw, &shared, UiUpdate::Transcribed(String::new()));
                     post(
                         hwnd_raw,
@@ -1393,11 +1411,13 @@ fn on_mic(c: &Controls) {
     }
 
     if c.shared.running.load(Ordering::Relaxed) {
+        win::settings::zeroize_string(&mut api_key);
         msg_box_info(c.hwnd, "Ashborn", "Stop the current task before speaking.", false);
         return;
     }
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    if win::voice::pick_stt_spec(provider_spec, &api_key, &env_lookup).is_none() {
+    let has_stt = win::voice::pick_stt_spec(provider_spec, &api_key, &saved_lookup).is_some();
+    win::settings::zeroize_string(&mut api_key);
+    if !has_stt {
         if !c.shared.settings_open.swap(true, Ordering::Relaxed) {
             toggle_settings_controls(c, true);
         }
