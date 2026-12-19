@@ -38,7 +38,7 @@
 
 **Ashborn** streams your screen and voice to the model you choose — OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, or a local model via Ollama / LM Studio / vLLM — executes commands line by line as they arrive, and routes quick checks (risk, done, addressed-to-me) to a fast decision model so the main planner only plans.
 
-> This project was originally improved for Windows from [https://github.com/walidboulanouar/freefall/tree/main](https://github.com/walidboulanouar/freefall/tree/main).
+> This project was originally improved for Windows from [https://github.com/walidboulanouar/freefall](https://github.com/walidboulanouar/freefall).
 
 - **Free & MIT-licensed.** Bring your own API key, local model, or use the offline **Demo** mode with no key at all.
 - **Native desktop clients.** Native **Rust / Win32** app on Windows, native **SwiftUI** menu-bar app on macOS, and **Rust / X11+Wayland** AppImage on Linux.
