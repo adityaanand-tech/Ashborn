@@ -1,0 +1,8 @@
+{
+  "about": "Models that passed the Ashborn benchmark. ashborn models marks them 'tested with Ashborn'. Add an id only after it passes the benchmark.",
+  "updated": "2026-12-15",
+  "models": {
+    "openrouter": [],
+    "vercel": []
+  }
+}

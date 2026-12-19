@@ -13,9 +13,9 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
-use freefall_client_core::privacy::{AxNode, TargetBinding};
-use freefall_client_core::protocol::AxElement;
+use ashborn_client_core::backend::{Accessibility, AxAction};
+use ashborn_client_core::privacy::{AxNode, TargetBinding};
+use ashborn_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
@@ -257,6 +257,12 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if let Ok(r) = unsafe { live.CurrentBoundingRectangle() }
+            && r.right > r.left
+            && r.bottom > r.top
+        {
+            super::overlay::show_rect(r.left, r.top, r.right, r.bottom, act.via());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

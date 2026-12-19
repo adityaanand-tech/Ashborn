@@ -23,7 +23,7 @@ use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// `client` in session.create, e.g. "freefall-windows/0.2".
+    /// `client` in session.create, e.g. "ashborn-windows/0.2".
     pub client_name: String,
     pub mode: Mode,
     pub scope: CaptureScope,
@@ -54,16 +54,16 @@ impl ClientConfig {
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
-     this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
+     this launch started, so nothing was sent. Another program may hold the port; close Ashborn and start it again";
 
 /// The brain's close reason when it serves only the app that started it
 /// (in the brain's server/__init__.py).
 const OWNER_ONLY_REASON: &str = "serves only the app that started it";
 
-/// Said instead of a bare close when another Freefall's brain holds the port.
-pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
-     so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
-     then start Freefall again";
+/// Said instead of a bare close when another Ashborn's brain holds the port.
+pub const ANOTHER_ASHBORN: &str = "another Ashborn is running, and its brain serves only the Ashborn that started it, \
+     so this run sent nothing. Close that Ashborn first (on Windows, the \"Ashborn brain\" window on the taskbar), \
+     then start Ashborn again";
 
 fn closed(reason: Option<String>) -> String {
     match reason {
@@ -72,11 +72,11 @@ fn closed(reason: Option<String>) -> String {
     }
 }
 
-/// A session refused because another Freefall started the brain gets the
+/// A session refused because another Ashborn started the brain gets the
 /// plain words; any other error stays as it is.
-fn another_freefall(error: String) -> String {
+fn another_ashborn(error: String) -> String {
     if error.contains(OWNER_ONLY_REASON) {
-        ANOTHER_FREEFALL.into()
+        ANOTHER_ASHBORN.into()
     } else {
         error
     }
@@ -84,6 +84,45 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// Answers a `confirm.request` interactively; returns whether to approve it.
+pub type ConfirmAsk = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
+/// Receives decoded `voice_out` PCM16 24 kHz mono samples from the brain.
+pub type VoiceOut = Box<dyn FnMut(&[u8])>;
+
+/// Visual cue mapped into global screen coordinates for desktop overlay rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayCue {
+    Point {
+        x: f64,
+        y: f64,
+    },
+    Circle {
+        x: f64,
+        y: f64,
+        r: f64,
+        label: String,
+    },
+    Arrow {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        label: String,
+    },
+    Box {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        label: String,
+    },
+    Clear,
+}
+
+/// Renders an overlay cue (`point`, `circle`, `arrow`, `highlight`, `clear`).
+pub type DrawCue = Box<dyn FnMut(OverlayCue)>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -144,6 +183,12 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Interactive confirmation handler for `confirm.request` (desktop UI).
+    confirm_ask: Option<ConfirmAsk>,
+    /// Optional binary voice playback handler for `voice_out` PCM16 frames.
+    voice_out: Option<VoiceOut>,
+    /// Optional desktop overlay renderer for `point` / v1 visual draw cues.
+    draw_cue: Option<DrawCue>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +220,9 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_ask: None,
+            voice_out: None,
+            draw_cue: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -189,6 +237,18 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn set_confirm_handler(&mut self, ask: ConfirmAsk) {
+        self.confirm_ask = Some(ask);
+    }
+
+    pub fn set_voice_handler(&mut self, play: VoiceOut) {
+        self.voice_out = Some(play);
+    }
+
+    pub fn set_draw_handler(&mut self, draw: DrawCue) {
+        self.draw_cue = Some(draw);
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -251,7 +311,7 @@ impl<T: Transport> Client<T> {
         let deadline = Instant::now() + timeout;
         let Some(expected) = expected else {
             while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                let event = self.pump(deadline - Instant::now()).map_err(another_ashborn)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
                     return Ok(c);
                 }
@@ -269,7 +329,7 @@ impl<T: Transport> Client<T> {
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
                     let why = closed(self.t.close_reason());
-                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                    return Err(another_ashborn(format!("{NOT_OURS} ({why})")));
                 }
                 Err(e) => return Err(format!("{NOT_OURS} ({e})")),
             };
@@ -398,7 +458,14 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes)
+                    && let Some(play) = &mut self.voice_out
+                {
+                    play(payload);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -427,7 +494,13 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(ask) = &mut self.confirm_ask {
+                    ask(r)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -523,6 +596,14 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        if self.draw_cue.is_some()
+            && let Some(cue) = parse_overlay_cue(&c.line, self.frames.back().map(|(_, m)| m))
+        {
+            if let Some(draw) = &mut self.draw_cue {
+                draw(cue);
+            }
+            return Ok(json!({ "via": "overlay" }));
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -786,6 +867,75 @@ impl<T: Transport> Drop for Client<T> {
     }
 }
 
+fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue> {
+    let trimmed = raw.trim();
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let (verb, rest) = trimmed.split_at(end);
+    let verb = verb.to_ascii_lowercase();
+    let rest = rest.trim();
+
+    if verb == "clear" && rest.is_empty() {
+        return Some(OverlayCue::Clear);
+    }
+
+    // Extract optional trailing quoted label: `"text"`.
+    let (nums_part, label) = if let Some(q1) = rest.find('"')
+        && rest.ends_with('"')
+        && rest.len() > q1 + 1
+    {
+        (&rest[..q1], rest[q1 + 1..rest.len() - 1].to_string())
+    } else {
+        (rest, String::new())
+    };
+    let nums: Vec<f64> = nums_part
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+
+    let to_pt = |px: f64, py: f64| -> (f64, f64) {
+        if let Some(m) = mapping
+            && let Ok(p) = m.to_global(px.round() as i64, py.round() as i64)
+        {
+            return p;
+        }
+        (px, py)
+    };
+    let scale = mapping.map(|m| m.region[2] / m.frame[0].max(1) as f64).unwrap_or(1.0);
+
+    match verb.as_str() {
+        "point" if nums.len() >= 2 => {
+            let (x, y) = to_pt(nums[0], nums[1]);
+            Some(OverlayCue::Point { x, y })
+        }
+        "circle" if nums.len() >= 3 => {
+            let (x, y) = to_pt(nums[0], nums[1]);
+            Some(OverlayCue::Circle {
+                x,
+                y,
+                r: (nums[2] * scale).max(12.0),
+                label,
+            })
+        }
+        "arrow" if nums.len() >= 4 => {
+            let (x1, y1) = to_pt(nums[0], nums[1]);
+            let (x2, y2) = to_pt(nums[2], nums[3]);
+            Some(OverlayCue::Arrow { x1, y1, x2, y2, label })
+        }
+        "highlight" | "box" if nums.len() >= 4 => {
+            let (x, y) = to_pt(nums[0], nums[1]);
+            Some(OverlayCue::Box {
+                x,
+                y,
+                w: (nums[2] * scale).max(12.0),
+                h: (nums[3] * scale).max(12.0),
+                label,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +956,99 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn confirm_handler_approves_or_denies_interactively() {
+        use crate::fakes;
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        c.set_confirm_handler(Box::new(|r| r.summary.contains("allow")));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        // Drain client's initial session.create message.
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        let ask_yes = json!({"confirm_id": "c_1", "cmd_id": "m_1", "summary": "allow typing", "countdown_s": 10.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.1, 2, &ask_yes))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        let Some(Incoming::Text(reply1)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected confirm.reply 1");
+        };
+        assert!(reply1.contains("\"approved\":true"), "{reply1}");
+
+        let ask_no = json!({"confirm_id": "c_2", "cmd_id": "m_2", "summary": "send message", "countdown_s": 10.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.2, 3, &ask_no))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        let Some(Incoming::Text(reply2)) = brain.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected confirm.reply 2");
+        };
+        assert!(reply2.contains("\"approved\":false"), "{reply2}");
+    }
+
+    #[test]
+    fn binary_voice_out_frame_reaches_voice_handler() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::fakes;
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let received = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let rec_clone = Rc::clone(&received);
+        c.set_voice_handler(Box::new(move |pcm| rec_clone.borrow_mut().extend_from_slice(pcm)));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+
+        let audio = media::encode(MediaKind::VoiceOut, 0.5, 1, &[1, 2, 3, 4]);
+        brain.send_binary(audio).unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(*received.borrow(), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn parse_overlay_cue_maps_v1_draw_and_point_lines() {
+        let m = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [960, 540],
+        };
+        assert_eq!(
+            parse_overlay_cue("circle 100 50 25 \"Check here\"", Some(&m)),
+            Some(OverlayCue::Circle {
+                x: 201.0,
+                y: 101.0,
+                r: 50.0,
+                label: "Check here".into(),
+            })
+        );
+        assert_eq!(
+            parse_overlay_cue("arrow 10 20 110 220", Some(&m)),
+            Some(OverlayCue::Arrow {
+                x1: 21.0,
+                y1: 41.0,
+                x2: 221.0,
+                y2: 441.0,
+                label: String::new(),
+            })
+        );
+        assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
+        assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
     }
 }

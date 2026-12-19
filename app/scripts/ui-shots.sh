@@ -1,22 +1,22 @@
 #!/bin/sh
-# Capture Freefall UI screenshots into ../.scratch/ui/, each cropped to a
-# Freefall-owned window (the demo stage or an app window), never the desktop.
+# Capture Ashborn UI screenshots into ../.scratch/ui/, each cropped to a
+# Ashborn-owned window (the demo stage or an app window), never the desktop.
 #
 #   scripts/ui-shots.sh [overlay|windows|all]
 #
-# Uses `freefall-client overlay-demo` (own backdrop, no input injected) and
-# `FreefallApp --shot NAME` (renders one window offscreen-safe and exits).
+# Uses `ashborn-client overlay-demo` (own backdrop, no input injected) and
+# `AshbornApp --shot NAME` (renders one window offscreen-safe and exits).
 set -eu
 cd "$(dirname "$0")/.."
 OUT="../.scratch/ui"
 mkdir -p "$OUT"
-FREEFALL_CLIENT=".build/debug/freefall-client"
-APP=".build/debug/FreefallApp"
+ASHBORN_CLIENT=".build/debug/ashborn-client"
+APP=".build/debug/AshbornApp"
 WHAT="${1:-all}"
 FRAME="$(mktemp -t ffframe)"
 
 shot_overlay() {  # state theme delay
-  "$FREEFALL_CLIENT" overlay-demo --state "$1" --theme "$2" --seconds "$(echo "$3 + 1.5" | bc)" --frame-file "$FRAME" >/dev/null 2>&1 &
+  "$ASHBORN_CLIENT" overlay-demo --state "$1" --theme "$2" --seconds "$(echo "$3 + 1.5" | bc)" --frame-file "$FRAME" >/dev/null 2>&1 &
   pid=$!
   sleep "$3"
   screencapture -x -R "$(cat "$FRAME")" "$OUT/overlay-$1-$2.png"
@@ -25,7 +25,7 @@ shot_overlay() {  # state theme delay
 }
 
 shot_sheet() {  # theme
-  "$FREEFALL_CLIENT" overlay-demo --sheet --theme "$1" --seconds 3.5 --frame-file "$FRAME" >/dev/null 2>&1 &
+  "$ASHBORN_CLIENT" overlay-demo --sheet --theme "$1" --seconds 3.5 --frame-file "$FRAME" >/dev/null 2>&1 &
   pid=$!
   sleep 2
   screencapture -x -o -l "$(cat "$FRAME")" "$OUT/buddy-states-$1.png"

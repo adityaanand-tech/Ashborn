@@ -7,9 +7,9 @@ from io import BytesIO
 
 from PIL import Image
 
-from freefall.config import Config
-from freefall.server.session import Session
-from freefall.types import Frame
+from ashborn.config import Config
+from ashborn.server.session import Session
+from ashborn.types import Frame
 
 FIXTURE = [
     dict(role="AXTextField", placeholder="Search", id="search-field", x=907, y=558, w=259, h=20),

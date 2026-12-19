@@ -8,10 +8,10 @@
 
 use std::time::Duration;
 
-use freefall_client_core::backend::Input;
-use freefall_client_core::plan::{Held, PlannedEvent};
-use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use ashborn_client_core::backend::Input;
+use ashborn_client_core::plan::{Held, PlannedEvent};
+use ashborn_client_core::privacy::TargetBinding;
+use ashborn_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::{monitor, probe};
+use super::{monitor, overlay, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
@@ -286,6 +286,18 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if matches!(mode, Mode::Background | Mode::Drive)
+            && let Some((pt, label)) = overlay::hint_for_events(events)
+        {
+            if let Some((x, y)) = pt {
+                overlay::show_point(x, y, label);
+            } else {
+                let mut cursor = POINT::default();
+                if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                    overlay::show_point(cursor.x, cursor.y, label);
+                }
+            }
+        }
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),

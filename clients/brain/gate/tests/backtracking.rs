@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use freefall_gate::agent::{agent_search, starts_freefall_agent};
-use freefall_gate::deny::{deny_text, normalize_for_deny, windows_asks, windows_deny_text};
+use ashborn_gate::agent::{agent_search, starts_ashborn_agent};
+use ashborn_gate::deny::{deny_text, normalize_for_deny, windows_asks, windows_deny_text};
 use serde_json::Value;
 
 /// Below this a timing is mostly noise, so growth is not judged on it.
@@ -23,7 +23,7 @@ const CAP_MS: f64 = 15.0;
 const ABORT_MS: f64 = 500.0;
 
 /// A check: Python deny_text after normalize_for_deny, windows_deny, or the
-/// typed Freefall agent rule.
+/// typed Ashborn agent rule.
 type Check = fn(&str) -> bool;
 
 fn ms(check: Check, text: &str, runs: usize) -> f64 {
@@ -63,9 +63,9 @@ fn deny(t: &str) -> bool {
     deny_text(&normalize_for_deny(t))
 }
 
-/// The typed Freefall agent rule (agent.rs): denies or asks, or neither.
+/// The typed Ashborn agent rule (agent.rs): denies or asks, or neither.
 fn agent(t: &str) -> bool {
-    starts_freefall_agent(t).is_some()
+    starts_ashborn_agent(t).is_some()
 }
 
 #[test]
@@ -145,10 +145,10 @@ fn no_adversarial_repeat_reaches_the_backtrack_limit() {
         for unit in data["units"].as_array().unwrap() {
             let t = whole(prefix.as_str().unwrap(), unit.as_str().unwrap(), cap);
             assert!(
-                freefall_gate::deny::deny_search(&normalize_for_deny(&t)).is_ok(),
+                ashborn_gate::deny::deny_search(&normalize_for_deny(&t)).is_ok(),
                 "deny {t:?}"
             );
-            assert!(freefall_gate::deny::windows_search(&t).is_ok(), "windows {t:?}");
+            assert!(ashborn_gate::deny::windows_search(&t).is_ok(), "windows {t:?}");
             assert!(agent_search(&t).is_ok(), "agent {t:?}");
         }
     }

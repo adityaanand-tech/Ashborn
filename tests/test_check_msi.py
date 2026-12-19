@@ -38,7 +38,7 @@ def good() -> dict:
             d("TARGETDIR", "", "SourceDir"),
             d("ProgramFiles64Folder", "TARGETDIR", "PFiles64"),
             d("ProgramMenuFolder", "TARGETDIR", "."),
-            d("INSTALLFOLDER", "ProgramFiles64Folder", "Freefall"),
+            d("INSTALLFOLDER", "ProgramFiles64Folder", "Ashborn"),
             d(BIN, "INSTALLFOLDER", "bin"),
             d(BRAIN, "INSTALLFOLDER", "brain"),
             d(PY, BRAIN, "pyth~1|python"),
@@ -48,22 +48,22 @@ def good() -> dict:
         ]
         + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
         "File": [
-            f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
-            f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
+            f("fLaunch", "cLaunch", "abcd.cmd|ashborn.cmd"),
+            f("fBrain", "cBrain", "efgh.cmd|ashborn-brain.cmd"),
             f("fLic", "cLic", "LICENSE.txt"),
-            f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
-            f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
+            f("fBinBrain", "cBinBrain", "ijkl.cmd|ashborn-brain.cmd"),
+            f("fExe", "cExe", "mnop.exe|ashborn-windows.exe"),
             f("fPy", "cPy", "python.exe"),
         ],
         "Shortcut": [
             {
-                "Shortcut": "FreefallStart",
+                "Shortcut": "AshbornStart",
                 "Directory_": "ProgramMenuFolder",
-                "Name": "Freefall",
-                "Target": "[INSTALLFOLDER]freefall.cmd",
+                "Name": "Ashborn",
+                "Target": "[INSTALLFOLDER]ashborn.cmd",
             }
         ],
-        "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
+        "Environment": [{"Environment": "AshbornPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
         "Dialog": [{"Dialog": n} for n in ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog", "FatalError")],
         "InstallUISequence": [{"Action": n} for n in ("CostFinalize", "WelcomeEulaDlg", "ProgressDlg", "ExitDialog")],
         "CustomAction": [
@@ -71,7 +71,7 @@ def good() -> dict:
                 "Action": "SetWIXUI_EXITDIALOGOPTIONALTEXT",
                 "Type": "51",
                 "Source": "WIXUI_EXITDIALOGOPTIONALTEXT",
-                "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
+                "Target": "Ashborn is installed in [INSTALLFOLDER]. Start it from the Start menu: Ashborn.",
             }
         ],
         "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
@@ -91,14 +91,14 @@ def v020() -> dict:
 def test_a_complete_package_passes():
     assert check_msi.problems(good()) == []
     paths = check_msi.install_paths(good())
-    assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
+    assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "ashborn.cmd"
 
 
 def test_the_v020_package_fails_on_every_missing_piece():
     found = "\n".join(check_msi.problems(v020()))
     for needle in (
-        "no freefall.cmd",
-        "no bin\\freefall-brain.cmd",
+        "no ashborn.cmd",
+        "no bin\\ashborn-brain.cmd",
         "no Shortcut table",
         "ExitDialog",
         "WelcomeEulaDlg",
@@ -111,12 +111,12 @@ def test_the_v020_package_fails_on_every_missing_piece():
 @pytest.mark.parametrize(
     ("change", "needle"),
     [
-        (lambda t: t["File"].pop(0), "no freefall.cmd"),
+        (lambda t: t["File"].pop(0), "no ashborn.cmd"),
         # The brain launcher in the top folder only: not found by name on PATH.
-        (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
+        (lambda t: t["File"].pop(3), "no bin\\ashborn-brain.cmd"),
         (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
-        (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
-        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
+        (lambda t: t["Component"][0].update(Directory_=BIN), "no ashborn.cmd"),
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]ashborn-brain.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -183,7 +183,7 @@ def test_the_client_must_not_need_the_visual_cpp_runtime():
 
 
 def test_the_command_line_exits_1_and_names_the_dll(tmp_path):
-    exe = tmp_path / "freefall-windows.exe"
+    exe = tmp_path / "ashborn-windows.exe"
     exe.write_bytes(pe(["kernel32.dll", "VCRUNTIME140.dll"]))
     done = subprocess.run(
         [sys.executable, "-I", str(ROOT / "scripts/ci/check_msi.py"), "imports", str(exe)],
@@ -322,6 +322,6 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
     copied = script.index('-Destination (Join-Path $Stage "bin")')
-    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
+    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\ashborn-windows.exe")')
     assert copied < check < script.index("4/4 MSI")
     assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]

@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from freefall.commands import MAX_TYPE_CHARS, Command, parse_line
-from freefall.config import Config
-from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import WINDOWS_DRIVE_TYPE_CHARS, type_too_long
-from freefall.server.session import Session
-from freefall.types import Frame
+from ashborn.commands import MAX_TYPE_CHARS, Command, parse_line
+from ashborn.config import Config
+from ashborn.providers.fake import FakeProvider
+from ashborn.server.dispatch import WINDOWS_DRIVE_TYPE_CHARS, type_too_long
+from ashborn.server.session import Session
+from ashborn.types import Frame
 
 from brain_host import as_brain_host
 
@@ -61,7 +61,7 @@ def test_only_windows_drive_type_lines_are_capped():
 
 
 def test_the_brain_platform_default_counts(monkeypatch):
-    from freefall import platforms
+    from ashborn import platforms
 
     monkeypatch.setattr(platforms, "local_platform", lambda: "windows")
     assert type_too_long(_type(1_001), "drive", None) is not None

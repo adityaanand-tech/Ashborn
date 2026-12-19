@@ -1,17 +1,17 @@
 //! The owner proof between a launcher-started brain and this client, the
 //! same handshake as the Mac app (`BrainLaunch.ownerProof`) and the brain
 //! (`server/__init__.py`): whoever starts the brain gives it a fresh random
-//! token in `FREEFALL_OWNER_TOKEN`. The client sends a fresh nonce and
-//! HMAC-SHA256(token, "freefall owner app\n" + nonce) in `session.create`;
-//! the brain answers HMAC-SHA256(token, "freefall owner brain\n" + nonce) in
+//! token in `ASHBORN_OWNER_TOKEN`. The client sends a fresh nonce and
+//! HMAC-SHA256(token, "ashborn owner app\n" + nonce) in `session.create`;
+//! the brain answers HMAC-SHA256(token, "ashborn owner brain\n" + nonce) in
 //! `session.created`. The token itself never crosses the socket, and a
 //! program that only holds the port cannot answer.
 
 /// The variable the brain reads its token from (and the launcher sets).
-pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
+pub const TOKEN_ENV: &str = "ASHBORN_OWNER_TOKEN";
 /// The brain URL the launcher started that brain on: the token only proves
 /// a brain at this address.
-pub const BRAIN_ENV: &str = "FREEFALL_OWNER_BRAIN";
+pub const BRAIN_ENV: &str = "ASHBORN_OWNER_BRAIN";
 
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -28,8 +28,8 @@ pub enum Role {
 impl Role {
     fn label(self) -> &'static [u8] {
         match self {
-            Role::App => b"freefall owner app\n",
-            Role::Brain => b"freefall owner brain\n",
+            Role::App => b"ashborn owner app\n",
+            Role::Brain => b"ashborn owner brain\n",
         }
     }
 }
@@ -66,10 +66,10 @@ pub fn from_env(brain: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Listener {
     Nothing,
-    /// A Freefall brain: it upgrades `/v1/freefall-probe` and closes it with
+    /// A Ashborn brain: it upgrades `/v1/ashborn-probe` and closes it with
     /// 1008 before any session exists (`server/__init__.py` `websocket`).
     /// No session, key or frame is involved.
-    Freefall,
+    Ashborn,
     /// Any other program (another app holding the port).
     Other,
 }
@@ -83,7 +83,7 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
     let deadline = Instant::now() + timeout;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let url = format!("ws://{addr}/v1/freefall-probe");
+    let url = format!("ws://{addr}/v1/ashborn-probe");
     let Ok((mut ws, _)) = tungstenite::client::client(url.as_str(), stream) else {
         return Listener::Other;
     };
@@ -93,7 +93,7 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
             return Listener::Other;
         }
         match ws.read() {
-            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => return Listener::Freefall,
+            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => return Listener::Ashborn,
             Ok(Message::Close(_)) | Err(_) => return Listener::Other,
             Ok(_) => {}
         }
@@ -106,7 +106,7 @@ pub enum Place {
     /// Start our brain here. `moved`: the asked port was held by another
     /// program, and this note says so.
     Start { addr: SocketAddr, moved: Option<String> },
-    /// A Freefall brain someone else runs answers at the asked address: use
+    /// A Ashborn brain someone else runs answers at the asked address: use
     /// it, unverified.
     Use(SocketAddr),
 }
@@ -123,7 +123,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
                 moved: None,
             });
         }
-        Listener::Freefall => return Ok(Place::Use(asked)),
+        Listener::Ashborn => return Ok(Place::Use(asked)),
         Listener::Other => {}
     }
     let last = asked.port().saturating_add(MORE_PORTS);
@@ -131,7 +131,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
         let addr = SocketAddr::new(asked.ip(), port);
         if probe(addr) == Listener::Nothing {
             let moved = format!(
-                "Port {} is used by another program (not a Freefall brain), so Freefall's brain listens on {port} this time.",
+                "Port {} is used by another program (not a Ashborn brain), so Ashborn's brain listens on {port} this time.",
                 asked.port()
             );
             return Ok(Place::Start {
@@ -147,8 +147,8 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
         format!("ss -ltnp | grep :{p}")
     };
     Err(format!(
-        "Port {p} is used by another program (not a Freefall brain), and so are ports {} to {last}. \
-         Close the program using port {p} (see which one with: {which}), then start Freefall again.",
+        "Port {p} is used by another program (not a Ashborn brain), and so are ports {} to {last}. \
+         Close the program using port {p} (see which one with: {which}), then start Ashborn again.",
         p.saturating_add(1)
     ))
 }
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn proofs_are_the_brains_proofs() {
-        // Python: hmac.new(b"t" * 32, b"freefall owner app\n" + b"n" * 32, sha256).hexdigest()
+        // Python: hmac.new(b"t" * 32, b"ashborn owner app\n" + b"n" * 32, sha256).hexdigest()
         let token = "t".repeat(32);
         let nonce = "n".repeat(32);
         let app = proof(&token, Role::App, &nonce);
@@ -280,8 +280,8 @@ mod tests {
     }
 
     // Computed with the brain's own owner_proof (server/__init__.py).
-    const PY_APP: &str = "414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349";
-    const PY_BRAIN: &str = "7347298f512ba4252d77c5c7b308848cf08b82624d70ba197e0e83f342a32351";
+    const PY_APP: &str = "3de05d09a5b062ed0c63c17030b5b2f2b5486d143cb4bcd23181ce1cff9f99f1";
+    const PY_BRAIN: &str = "eef27b224708a422ee4e4ce1af46ae198b7ec9595d4a8adb2122e31999cff76f";
 
     #[test]
     fn random_hex_is_fresh_and_long_enough_for_the_brain() {
@@ -312,12 +312,12 @@ mod tests {
                 moved: None
             })
         );
-        let freefall = |_: SocketAddr| Listener::Freefall;
-        assert_eq!(place(addr(8765), &freefall), Ok(Place::Use(addr(8765))));
-        // 8765 is another program, 8766 a Freefall brain we cannot prove: skip both.
+        let ashborn = |_: SocketAddr| Listener::Ashborn;
+        assert_eq!(place(addr(8765), &ashborn), Ok(Place::Use(addr(8765))));
+        // 8765 is another program, 8766 a Ashborn brain we cannot prove: skip both.
         let busy = |a: SocketAddr| match a.port() {
             8765 => Listener::Other,
-            8766 => Listener::Freefall,
+            8766 => Listener::Ashborn,
             _ => Listener::Nothing,
         };
         match place(addr(8765), &busy).unwrap() {
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_tells_a_freefall_brain_from_another_program_and_an_empty_port() {
+    fn the_probe_tells_a_ashborn_brain_from_another_program_and_an_empty_port() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -373,7 +373,7 @@ mod tests {
             let _ = ws.close(Some(frame));
             let _ = ws.read();
         });
-        assert_eq!(listener(brain_addr, wait), Listener::Freefall);
+        assert_eq!(listener(brain_addr, wait), Listener::Ashborn);
         t.join().unwrap();
     }
 }

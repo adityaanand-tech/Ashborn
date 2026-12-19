@@ -3,13 +3,20 @@
 
 pub mod ax;
 pub mod capture;
+pub mod diag;
+pub mod icon;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod overlay;
 pub mod probe;
+pub mod settings;
+pub mod update;
+pub mod voice;
 
-use freefall_client_core::backend::Backends;
-use freefall_client_core::privacy::TargetBinding;
+use ashborn_client_core::backend::Backends;
+use ashborn_client_core::privacy::TargetBinding;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
@@ -23,7 +30,7 @@ pub fn init() -> Result<(), String> {
         // Fails when already set (by a manifest): fine either way.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if hr.is_err() {
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
     }

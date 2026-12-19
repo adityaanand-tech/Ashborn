@@ -13,13 +13,13 @@ import subprocess
 
 import pytest
 
-from freefall.act import focus
-from freefall.act.focus import MacFrontApp, bring_to_front, make_front_app
-from freefall.brain import loop
-from freefall.brain.loop import TARGET_NOT_IN_FRONT, sends_keys
-from freefall.commands import parse_line
-from freefall.decide.fake import FakeDecider
-from freefall.elements import parse_table
+from ashborn.act import focus
+from ashborn.act.focus import MacFrontApp, bring_to_front, make_front_app
+from ashborn.brain import loop
+from ashborn.brain.loop import TARGET_NOT_IN_FRONT, sends_keys
+from ashborn.commands import parse_line
+from ashborn.decide.fake import FakeDecider
+from ashborn.elements import parse_table
 
 from brain_host import as_brain_host
 from test_elements import FIELD, payload

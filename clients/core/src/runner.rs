@@ -1,7 +1,7 @@
 //! The command line both client binaries share.
 //!
 //! ```text
-//! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+//! ashborn-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //! ```
 //!
@@ -10,6 +10,7 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -19,7 +20,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_ASHBORN, Client, ClientConfig, ConfirmAsk, DrawCue, UserMonitor, VoiceOut};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,7 +101,7 @@ pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connecti
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
 
 /// The binaries' exit code for a run: 0 when the task finished (or there was
-/// no task, only a connection check), 3 when another Freefall's brain refused
+/// no task, only a connection check), 3 when another Ashborn's brain refused
 /// the run, 1 with the reason on stderr otherwise.
 /// Lines already went to stdout, so a failed task still shows its results.
 pub fn exit_code(result: Result<(), String>) -> i32 {
@@ -108,8 +109,8 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");
-            if e.starts_with(ANOTHER_FREEFALL) {
-                ANOTHER_FREEFALL_EXIT
+            if e.starts_with(ANOTHER_ASHBORN) {
+                ANOTHER_ASHBORN_EXIT
             } else {
                 1
             }
@@ -117,10 +118,10 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
     }
 }
 
-/// The exit code when another Freefall's brain refused this run: the Start
-/// menu entry tells the user to close that Freefall instead of starting a
+/// The exit code when another Ashborn's brain refused this run: the Start
+/// menu entry tells the user to close that Ashborn instead of starting a
 /// second brain that cannot get the port.
-pub const ANOTHER_FREEFALL_EXIT: i32 = 3;
+pub const ANOTHER_ASHBORN_EXIT: i32 = 3;
 
 pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -202,7 +203,52 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_options(client_name, a, backends, hooks, false, None, None, output)
+}
+
+/// [`run_with_output`] with optional Drive consent, interactive confirmation
+/// callback, and external cancellation flag (used by the Windows desktop UI).
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_options(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    drive_consent: bool,
+    confirm_ask: Option<ConfirmAsk>,
+    cancel: Option<&AtomicBool>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_ui(
+        client_name,
+        a,
+        backends,
+        hooks,
+        drive_consent,
+        confirm_ask,
+        None,
+        None,
+        cancel,
+        output,
+    )
+}
+
+/// Full desktop UI session runner with Drive consent, confirmations, live voice
+/// output playback, visual draw overlay cues, and cancellation flag.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_ui(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    drive_consent: bool,
+    confirm_ask: Option<ConfirmAsk>,
+    voice_out: Option<VoiceOut>,
+    draw_cue: Option<DrawCue>,
+    cancel: Option<&AtomicBool>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -215,6 +261,7 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = drive_consent;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -236,6 +283,15 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = confirm_ask {
+        c.set_confirm_handler(ask);
+    }
+    if let Some(play) = voice_out {
+        c.set_voice_handler(play);
+    }
+    if let Some(draw) = draw_cue {
+        c.set_draw_handler(draw);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -270,7 +326,7 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task_cancellable(&mut c, Duration::from_secs(a.seconds), cancel, || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -326,13 +382,26 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
 /// huge `--seconds` never overflows an `Instant`.
+#[cfg(test)]
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    wait_for_task_cancellable(c, budget, None, elapsed)
+}
+
+fn wait_for_task_cancellable<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    cancel: Option<&AtomicBool>,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("stopped by user".into());
+        }
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
             break;
@@ -499,9 +568,9 @@ mod tests {
     }
 
     #[test]
-    fn a_brain_that_serves_another_freefall_is_named_plainly() {
-        use crate::session::ANOTHER_FREEFALL;
-        assert_eq!(exit_code(Err(ANOTHER_FREEFALL.into())), ANOTHER_FREEFALL_EXIT);
+    fn a_brain_that_serves_another_ashborn_is_named_plainly() {
+        use crate::session::ANOTHER_ASHBORN;
+        assert_eq!(exit_code(Err(ANOTHER_ASHBORN.into())), ANOTHER_ASHBORN_EXIT);
         assert_eq!(exit_code(Err("cannot reach the brain: refused".into())), 1);
     }
 
@@ -561,7 +630,7 @@ mod tests {
 
     fn anthropic_brain() -> serde_json::Value {
         serde_json::json!({
-            "session": "s_1", "brain": "freefall/0.2",
+            "session": "s_1", "brain": "ashborn/0.2",
             "provider": "anthropic:claude-sonnet-5", "decider": "local", "stt": "off", "voice_local": false
         })
     }
@@ -591,14 +660,14 @@ mod tests {
     }
 
     fn consent_file(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("freefall-runner-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ashborn-runner-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join(consent::FILE)
     }
 
     #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
-        // The Linux menu entry runs `freefall` with no arguments: it used to
+        // The Linux menu entry runs `ashborn` with no arguments: it used to
         // send one full-screen frame before looking at --text.
         let (url, brain) = stub_brain(anthropic_brain());
         let a = parse_args(&s(&["--brain", &url])).unwrap();
@@ -674,17 +743,17 @@ mod tests {
 
         let cases = [
             (
-                "freefall-windows/0.2",
+                "ashborn-windows/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Freefall again.",
+                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Ashborn again.",
             ),
             (
-                "freefall-linux/0.2",
+                "ashborn-linux/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Freefall from that terminal.",
+                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Ashborn from that terminal.",
             ),
             (
-                "freefall-linux/0.2",
+                "ashborn-linux/0.2",
                 "dry_run_only",
                 "The demo model only runs in dry run.",
             ),

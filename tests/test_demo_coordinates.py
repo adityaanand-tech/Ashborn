@@ -4,10 +4,10 @@ import asyncio
 
 import pytest
 
-from freefall.capture.gate import fit_size
-from freefall.commands import Command, parse_all
-from freefall.providers.fake import DEMO_SCRIPT, FakeProvider, create
-from freefall.types import Frame
+from ashborn.capture.gate import fit_size
+from ashborn.commands import Command, parse_all
+from ashborn.providers.fake import DEMO_SCRIPT, FakeProvider, create
+from ashborn.types import Frame
 
 
 def reply(provider, *images):
@@ -30,7 +30,7 @@ def reply(provider, *images):
     ],
 )
 def test_demo_fits_latest_frame(monkeypatch, display, target):
-    monkeypatch.delenv("FREEFALL_FAKE_SCRIPT_FILE", raising=False)
+    monkeypatch.delenv("ASHBORN_FAKE_SCRIPT_FILE", raising=False)
     provider = create("demo", None)
     w, h = fit_size(*display, 1280)
     normal = Frame(b"", 1280, 720, 0)

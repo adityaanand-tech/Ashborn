@@ -3,15 +3,15 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
-use freefall_client_core::fakes::{self, FakeHandles};
-use freefall_client_core::media;
-use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
-use freefall_client_core::protocol::*;
-use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
-use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
-use freefall_client_core::{Client, ClientConfig};
+use ashborn_client_core::backend::{AxAction, Input};
+use ashborn_client_core::fakes::{self, FakeHandles};
+use ashborn_client_core::media;
+use ashborn_client_core::plan::PlannedEvent;
+use ashborn_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
+use ashborn_client_core::protocol::*;
+use ashborn_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use ashborn_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use ashborn_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
 
 const APP: TargetBinding = TargetBinding {
@@ -54,7 +54,7 @@ impl Brain {
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(private.then_some(APP));
-    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    let mut cfg = ClientConfig::new("ashborn-test/0.1");
     cfg.mode = mode;
     if private {
         cfg.scope = CaptureScope::Private {
@@ -64,7 +64,7 @@ fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandl
         };
     }
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    brain.say("session.created", json!({"session": "s_1", "brain": "ashborn/0.2"}));
     let mut c = Client::new(cfg, client_end, backends);
     c.start(Duration::from_secs(1)).unwrap();
     let create = brain.expect("session.create");
@@ -392,8 +392,8 @@ fn guide_mode_refuses_every_acting_command_and_posts_nothing() {
 
 #[test]
 fn windows_private_session_announces_the_selected_display_before_the_first_frame() {
-    use freefall_client_core::backend::{Capture, Frame};
-    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use ashborn_client_core::backend::{Capture, Frame};
+    use ashborn_client_core::privacy::{CapturePlan, WindowInfo};
 
     struct Screens(fakes::FakeCapture);
 
@@ -434,7 +434,7 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
         owner: Some(APP),
         ..Default::default()
     }));
-    let mut cfg = ClientConfig::new("freefall-windows/0.1");
+    let mut cfg = ClientConfig::new("ashborn-windows/0.1");
     cfg.scope = CaptureScope::Private {
         display: 7,
         binding: APP,
@@ -465,8 +465,8 @@ fn each_capture_cycle_reads_the_live_display_layout() {
     // layout before it reads bounds, so the frame's region follows the
     // monitor instead of the startup coordinates (Private mode found no
     // target window there before).
-    use freefall_client_core::backend::{Capture, Frame};
-    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use ashborn_client_core::backend::{Capture, Frame};
+    use ashborn_client_core::privacy::{CapturePlan, WindowInfo};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -518,7 +518,7 @@ fn each_capture_cycle_reads_the_live_display_layout() {
         os: os.clone(),
         live: [0.0, 0.0],
     });
-    let mut cfg = ClientConfig::new("freefall-windows/0.1");
+    let mut cfg = ClientConfig::new("ashborn-windows/0.1");
     cfg.scope = CaptureScope::Private {
         display: 1,
         binding: APP,
@@ -551,9 +551,9 @@ fn each_capture_cycle_reads_the_live_display_layout() {
 fn session_create_carries_the_platform() {
     let (client_end, brain_end) = mem_pair();
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    brain.say("session.created", json!({"session": "s_1", "brain": "ashborn/0.2"}));
     let mut c = Client::new(
-        ClientConfig::new("freefall-windows/0.1"),
+        ClientConfig::new("ashborn-windows/0.1"),
         client_end,
         fakes::backends(None).0,
     );
@@ -562,9 +562,9 @@ fn session_create_carries_the_platform() {
     let (_, mut brain2) = {
         let (client_end, brain_end) = mem_pair();
         let mut b = Brain(brain_end);
-        b.say("session.created", json!({"session": "s_2", "brain": "freefall/0.2"}));
+        b.say("session.created", json!({"session": "s_2", "brain": "ashborn/0.2"}));
         let mut c = Client::new(
-            ClientConfig::new("freefall-test/0.1"),
+            ClientConfig::new("ashborn-test/0.1"),
             client_end,
             fakes::backends(None).0,
         );
@@ -581,11 +581,11 @@ fn session_create_carries_the_platform() {
 fn drive_session() -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(None);
-    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    let mut cfg = ClientConfig::new("ashborn-test/0.1");
     cfg.mode = Mode::Drive;
     cfg.drive_consent = true;
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    brain.say("session.created", json!({"session": "s_1", "brain": "ashborn/0.2"}));
     let mut c = Client::new(cfg, client_end, backends);
     c.start(Duration::from_secs(1)).unwrap();
     brain.expect("session.create");
@@ -946,7 +946,7 @@ fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<
         name: "FixtureApp".into(),
     };
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    brain.say("session.created", json!({"session": "s_1", "brain": "ashborn/0.2"}));
     let mut c = Client::new(cfg, client_end, backends);
     c.start(T).unwrap();
     brain.expect("session.create");
@@ -957,7 +957,7 @@ fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<
 
 #[test]
 fn background_off_target_window_refusals_get_distinct_local_hints() {
-    let (mut c, mut brain, h) = off_target_session("freefall-windows/0.1", Mode::Background, "off_target_window");
+    let (mut c, mut brain, h) = off_target_session("ashborn-windows/0.1", Mode::Background, "off_target_window");
     let bg = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
     let r = command(
         &mut brain,
@@ -999,9 +999,9 @@ fn background_off_target_window_refusals_get_distinct_local_hints() {
 
 #[test]
 fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures() {
-    let windows = "freefall-windows/0.1";
+    let windows = "ashborn-windows/0.1";
     for (client, mode, error) in [
-        ("freefall-linux/0.1", Mode::Background, "off_target_window"),
+        ("ashborn-linux/0.1", Mode::Background, "off_target_window"),
         (windows, Mode::Drive, "off_target_window"),
         (
             windows,

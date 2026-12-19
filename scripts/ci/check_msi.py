@@ -1,9 +1,9 @@
 """Check the built Windows MSI and its client before anyone installs them. Stdlib only.
 
-    python3 scripts/ci/check_msi.py tables <Freefall-x.y.z-x64.msi>
-    python3 scripts/ci/check_msi.py imports <freefall-windows.exe>
+    python3 scripts/ci/check_msi.py tables <Ashborn-x.y.z-x64.msi>
+    python3 scripts/ci/check_msi.py imports <ashborn-windows.exe>
 
-The v0.2.0 MSI installed no launcher (no freefall.cmd, no bin\\freefall-brain.cmd),
+The v0.2.0 MSI installed no launcher (no ashborn.cmd, no bin\\ashborn-brain.cmd),
 no Start menu entry, and showed no setup pages: a progress bar that closed
 with no last page, so to a new user the install looked like it had stopped
 (public #1440, #1462). Its client also needed the Visual C++ runtime, which a
@@ -13,7 +13,7 @@ clean Windows does not have.
 what the sources say. It fails unless the package has:
   - the launchers, the client, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the Start menu entry "Ashborn" running ashborn.cmd;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -37,10 +37,10 @@ from pathlib import Path
 UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
 # Paths under the install folder, compared without case.
 REQUIRED_FILES = (
-    "freefall.cmd",
-    "freefall-brain.cmd",
-    "bin\\freefall-brain.cmd",
-    "bin\\freefall-windows.exe",
+    "ashborn.cmd",
+    "ashborn-brain.cmd",
+    "bin\\ashborn-brain.cmd",
+    "bin\\ashborn-windows.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
@@ -200,17 +200,17 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        launcher = shipped.get("ashborn.cmd")
+        targets = {"[installfolder]ashborn.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
         entry = [
             s
             for s in tables["Shortcut"]
             if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
+            and _long(s.get("Name", "")) == "Ashborn"
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append("Shortcut table: no Start menu entry Ashborn running ashborn.cmd")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
@@ -229,7 +229,7 @@ def problems(tables: dict[str, Table]) -> list[str]:
         c.get("Source") == "WIXUI_EXITDIALOGOPTIONALTEXT" and "[INSTALLFOLDER]" in c.get("Target", "")
         for c in tables.get("CustomAction", [])
     ):
-        out.append("the last page does not say where Freefall went (WIXUI_EXITDIALOGOPTIONALTEXT)")
+        out.append("the last page does not say where Ashborn went (WIXUI_EXITDIALOGOPTIONALTEXT)")
 
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:

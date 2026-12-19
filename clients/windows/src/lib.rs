@@ -1,7 +1,7 @@
-//! Freefall client for Windows.
+//! Ashborn client for Windows.
 //!
 //! The session, protocol, safety and privacy rules come from
-//! `freefall-client-core`. This crate adds the Windows backends:
+//! `ashborn-client-core`. This crate adds the Windows backends:
 //!
 //! - capture: Windows.Graphics.Capture. Full screen (the default): one
 //!   monitor item. Private mode (opt-in): one item per top-level window of
@@ -29,16 +29,19 @@ pub mod uia;
 pub mod winlist;
 
 #[cfg(windows)]
+pub mod gui;
+#[cfg(windows)]
 pub mod win;
 
-use std::io::{BufRead, IsTerminal, Write};
+#[cfg_attr(windows, allow(unused_imports))]
+use std::io::{IsTerminal, Write};
 
-use freefall_client_core::consent::Gate;
-use freefall_client_core::fakes;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use ashborn_client_core::consent::Gate;
+use ashborn_client_core::fakes;
+use ashborn_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
-    "freefall-windows/",
+    "ashborn-windows/",
     env!("CARGO_PKG_VERSION_MAJOR"),
     ".",
     env!("CARGO_PKG_VERSION_MINOR")
@@ -51,19 +54,23 @@ pub fn disclosure(a: &Args) -> String {
         None => "your full screen (display 1)".into(),
     };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
+        "Ashborn is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
-         Esc twice may not reach Freefall while a window running as administrator has focus; \
+         Esc twice may not reach Ashborn while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
     )
 }
 
-/// The binary: `--fake` runs the fake backends on any OS; bare launch on an
-/// interactive terminal (e.g. double-clicking `freefall-windows.exe`) opens an
-/// interactive prompt; otherwise runs the requested command or connection check.
+/// The binary: `--fake` runs the fake backends on any OS; bare launch (or
+/// `--gui`) on Windows opens the desktop window; otherwise runs the requested
+/// command or connection check.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() || (args.len() == 1 && args[0] == "--gui") {
+        return gui::run();
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -71,6 +78,7 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    #[cfg(not(windows))]
     if args.is_empty() && std::io::stdin().is_terminal() {
         return run_interactive(&a);
     }
@@ -86,6 +94,7 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum PromptAction<'a> {
     Quit,
@@ -93,6 +102,7 @@ enum PromptAction<'a> {
     Run(&'a str),
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn classify_prompt(line: &str) -> PromptAction<'_> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -104,6 +114,7 @@ fn classify_prompt(line: &str) -> PromptAction<'_> {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn pause_on_error(msg: &str) {
     eprintln!("error: {msg}");
     eprint!("Press Enter to close...");
@@ -112,10 +123,11 @@ fn pause_on_error(msg: &str) {
     let _ = std::io::stdin().read_line(&mut buf);
 }
 
-/// Interactive session when `freefall-windows.exe` is opened directly with no
+/// Interactive session when `ashborn-windows.exe` is opened directly with no
 /// CLI flags (double-clicked in Explorer or run bare in a terminal).
+#[cfg_attr(windows, allow(dead_code))]
 fn run_interactive(a: &Args) -> i32 {
-    println!("Windows preview: Freefall plans each task and shows what it would do.");
+    println!("Windows preview: Ashborn plans each task and shows what it would do.");
     println!("It does not click or type yet.\n");
     let exe = std::env::current_exe().unwrap_or_default();
     let mut ensured = match brain::ensure(&a.brain, &exe, brain::START_WAIT) {
@@ -154,21 +166,20 @@ fn run_interactive(a: &Args) -> i32 {
             None => explain(e),
         };
         pause_on_error(&msg);
-        return if msg.starts_with(freefall_client_core::session::ANOTHER_FREEFALL) {
-            freefall_client_core::runner::ANOTHER_FREEFALL_EXIT
+        return if msg.starts_with(ashborn_client_core::session::ANOTHER_ASHBORN) {
+            ashborn_client_core::runner::ANOTHER_ASHBORN_EXIT
         } else {
             1
         };
     }
-    println!("Freefall is ready. Esc twice stops a task. Type 'exit' or 'quit' to close.\n");
+    println!("Ashborn is ready. Esc twice stops a task. Type 'exit' or 'quit' to close.\n");
 
     let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
     loop {
-        print!("What should Freefall do? ");
+        print!("What should Ashborn do? ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match stdin.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
@@ -267,7 +278,7 @@ pub fn explain(error: String) -> String {
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target, a.mode == ashborn_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -298,7 +309,7 @@ mod tests {
 
     #[test]
     fn client_name_reports_the_package_release() {
-        let release = CLIENT_NAME.strip_prefix("freefall-windows/").unwrap();
+        let release = CLIENT_NAME.strip_prefix("ashborn-windows/").unwrap();
         assert!(release.split('.').eq(env!("CARGO_PKG_VERSION").split('.').take(2)));
     }
 
@@ -320,7 +331,7 @@ mod tests {
         let refused = "cannot reach the brain: connection refused (os error 10061)".to_string();
         let explained = explain(refused.clone());
         assert!(explained.starts_with(&refused));
-        assert!(explained.contains("freefall-brain.cmd"), "{explained}");
+        assert!(explained.contains("ashborn-brain.cmd"), "{explained}");
         assert!(explained.contains("--port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);

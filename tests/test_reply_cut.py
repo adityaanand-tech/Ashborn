@@ -6,8 +6,8 @@ import asyncio
 
 import pytest
 
-from freefall.providers import get_provider
-from freefall.providers.fake import FakeProvider
+from ashborn.providers import get_provider
+from ashborn.providers.fake import FakeProvider
 from test_brain import _clicks, _live
 import test_providers
 from test_providers import cfg_with, collect, sse

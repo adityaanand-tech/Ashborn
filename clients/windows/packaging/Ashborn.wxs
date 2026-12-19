@@ -1,0 +1,90 @@
+<!--
+  Ashborn for Windows: the client binary and the bundled brain (python.org's
+  signed embeddable CPython with the brain and its pinned dependencies). WiX
+  Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
+  files and passes the three variables below.
+  Per-machine install into Program Files; bin\ goes on PATH. A Start menu
+  entry "Ashborn" runs ashborn.cmd, which starts the brain and asks for
+  tasks. The installer shows the license, progress, and a last page that says
+  where Ashborn went and how to start it. Apps and features lists it.
+
+  Built on the public msi job, which also installs it, checks the Start menu
+  entry and the Apps and features entry, and removes it (check-msi.ps1).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="Ashborn"
+      Manufacturer="Ashborn"
+      Version="$(var.Version)"
+      UpgradeCode="8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
+      Scope="perMachine"
+      Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Ashborn is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Apps and features: links. No Modify button (there is one feature):
+         WixUI_Minimal below sets ARPNOMODIFY itself, and setting it here too
+         fails the build (WIX0091, duplicate property). -->
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/adityaanand-tech/freefall" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/adityaanand-tech/freefall/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Ashborn" />
+    </StandardDirectory>
+
+    <!-- Everything build-msi.ps1 staged: bin\, brain\, ashborn.cmd, ashborn-brain.cmd, LICENSE.txt. -->
+    <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="5B0D6E43-2C55-4B7A-9E0E-4C1E8F0B9A21">
+      <Environment Id="AshbornPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
+    </Component>
+
+    <!-- The Start menu entry, for all users (ProgramMenuFolder is the common
+         Start menu in a per-machine install). cmd.exe runs the launcher, so
+         no new program ships for it. A shortcut's component needs a registry
+         key path under HKCU (ICE43), as in WiX's own Start menu example. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
+        <Shortcut Id="AshbornStart"
+                  Name="Ashborn"
+                  Description="Start the Ashborn brain and give it tasks"
+                  Target="[INSTALLFOLDER]ashborn.cmd"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Ashborn" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <!-- Desktop shortcut launching the native Windows window (ashborn-windows.exe). -->
+    <Icon Id="AshbornIcon" SourceFile="$(sys.SOURCEFILEDIR)ashborn.ico" />
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopEntry" Guid="6C1A9D4E-3B2F-4F8A-B712-9C4D5E6F8A21">
+        <Shortcut Id="AshbornDesktop"
+                  Name="Ashborn"
+                  Description="Open the Ashborn Windows desktop window"
+                  Target="[INSTALLFOLDER]bin\ashborn-windows.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AshbornIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Ashborn" Name="DesktopEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Ashborn" Level="1">
+      <ComponentGroupRef Id="Staged" />
+      <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="StartMenuEntry" />
+      <ComponentRef Id="DesktopEntry" />
+    </Feature>
+
+    <!-- License, progress and a last page. The last page names the folder,
+         set at run time so [INSTALLFOLDER] is the real one. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+                 Value="Ashborn is installed in [INSTALLFOLDER]. Start it from the Start menu: Ashborn."
+                 After="CostFinalize"
+                 Sequence="ui" />
+  </Package>
+</Wix>

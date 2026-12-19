@@ -1,6 +1,6 @@
 """Nemotron 3.5 Decision (`--decider nemotron`), ported from public #583.
 
-The Freefall lead's conditions for the port:
+The Ashborn lead's conditions for the port:
 - it answers in the same shape as the other deciders (Answer rows, and the
   gate's Verdict);
 - bad, malformed or empty output fails closed: the gate asks, the speech
@@ -20,12 +20,12 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from freefall.audio.voice import VoicePipeline
-from freefall.commands import parse_line
-from freefall.decide.base import Answer, MalformedDecision, Question
-from freefall.decide.jev import JevDecider
-from freefall.decide.nemotron import MODEL, NemotronDecider
-from freefall.safety.gate import SafetyGate, Verdict
+from ashborn.audio.voice import VoicePipeline
+from ashborn.commands import parse_line
+from ashborn.decide.base import Answer, MalformedDecision, Question
+from ashborn.decide.jev import JevDecider
+from ashborn.decide.nemotron import MODEL, NemotronDecider
+from ashborn.safety.gate import SafetyGate, Verdict
 from brain_host import as_brain_host
 
 
@@ -64,7 +64,7 @@ def server(reply, seen=None):
     # Jev opens its own httpx.AsyncClient; Nemotron uses the pooled one.
     with (
         patch("httpx.AsyncClient", return_value=client),
-        patch("freefall.decide.nemotron.client", return_value=client),
+        patch("ashborn.decide.nemotron.client", return_value=client),
     ):
         yield
 
@@ -177,7 +177,7 @@ def test_an_unreachable_server_is_a_failed_decider_like_any_other():
 
 # ------------------------------------------------ no key, nothing leaked
 def test_no_key_is_sent_and_nothing_leaks(monkeypatch, caplog, capsys):
-    for env in ("FREEFALL_NEMOTRON_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"):
+    for env in ("ASHBORN_NEMOTRON_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.setenv(env, SECRET)
     seen: list[httpx.Request] = []
     caplog.set_level(logging.DEBUG)

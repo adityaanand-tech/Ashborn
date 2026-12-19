@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from freefall import cli
-from freefall.cli import _perm_checks_windows
+from ashborn import cli
+from ashborn.cli import _perm_checks_windows
 
 
 def microphone():
@@ -37,7 +37,7 @@ def test_missing_voice_extra_has_install_instructions(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", None)
     _, status, hint = microphone()
     assert status == "not checked"
-    assert "freefall[voice]" in hint
+    assert "ashborn[voice]" in hint
 
 
 class _BrokenImport:
@@ -90,3 +90,14 @@ def test_a_query_that_answers_in_time_is_not_cut_short(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(check_input_settings=lambda **_: time.sleep(0.05)))
     monkeypatch.setattr(cli, "_MIC_QUERY_TIMEOUT_S", 5.0)
     assert microphone()[1] == "ok"
+
+
+def test_cli_transcribe_wav_prints_transcript(tmp_path, capsys):
+    from ashborn.audio.sources import write_wav
+
+    wav = tmp_path / "cmd.wav"
+    # 1 second of silence at 16 kHz PCM16 -> FakeSTT emits full multi-word text.
+    write_wav(wav, b"\x00\x00" * 16000, 16000)
+    code = cli.main(["transcribe", str(wav), "--stt", "fake:open notepad"])
+    assert code == 0
+    assert capsys.readouterr().out.strip() == "open notepad"

@@ -7,7 +7,7 @@
 # Ubuntu packages:
 #   sudo apt-get install -y xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0
 #
-# Set FREEFALL_PYTHON to a Python with the brain installed to also run the
+# Set ASHBORN_PYTHON to a Python with the brain installed to also run the
 # whole client against the brain with the scripted fake model.
 set -euo pipefail
 
@@ -21,8 +21,8 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 # Re-run inside a private D-Bus session so nothing reaches the user's bus.
-if [ -z "${FREEFALL_E2E_INNER:-}" ]; then
-  exec env FREEFALL_E2E_INNER=1 dbus-run-session -- "$0" "$@"
+if [ -z "${ASHBORN_E2E_INNER:-}" ]; then
+  exec env ASHBORN_E2E_INNER=1 dbus-run-session -- "$0" "$@"
 fi
 
 mkdir -p "$ROOT/.scratch"
@@ -85,11 +85,11 @@ start_fixture() { # status name color x y
   exit 1
 }
 
-start_fixture "$SCRATCH/target.json" freefall-fixture '#2050c0' 100 100
-start_fixture "$SCRATCH/other.json" freefall-other '#e02020' 300 200
+start_fixture "$SCRATCH/target.json" ashborn-fixture '#2050c0' 100 100
+start_fixture "$SCRATCH/other.json" ashborn-other '#e02020' 300 200
 sleep 0.5
 
-export FREEFALL_LINUX_E2E=1
-export FREEFALL_FIXTURE_STATUS="$SCRATCH/target.json"
-export FREEFALL_OTHER_STATUS="$SCRATCH/other.json"
-cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture
+export ASHBORN_LINUX_E2E=1
+export ASHBORN_FIXTURE_STATUS="$SCRATCH/target.json"
+export ASHBORN_OTHER_STATUS="$SCRATCH/other.json"
+cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p ashborn-linux --test xvfb_e2e -- --nocapture

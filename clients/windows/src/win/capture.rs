@@ -11,9 +11,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::DisplayInfo;
+use ashborn_client_core::backend::{Capture, Frame};
+use ashborn_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
+use ashborn_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -246,13 +246,20 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub struct WinCapture {
+    /// Open streams: monitors keyed by -(display id), windows by HWND.
+    /// Dropped before `d3d` so capture sessions close while the device lives.
+    streams: HashMap<isize, Stream>,
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
-    /// Open streams: monitors keyed by -(display id), windows by HWND.
-    streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+}
+
+impl Drop for WinCapture {
+    fn drop(&mut self) {
+        self.streams.clear();
+    }
 }
 
 impl WinCapture {
