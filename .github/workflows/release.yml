@@ -17,6 +17,17 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<pyproject.toml version>)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish the release instead of leaving it as a draft"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -37,17 +48,28 @@ jobs:
     name: version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: The tag is v<pyproject.toml version>
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           want="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$GITHUB_REF_NAME" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml ($want): bump the version files before tagging"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG:-$want}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [ "$tag" != "$want" ]; then
+            echo "::error::tag $tag does not match pyproject.toml ($want): bump the version files before tagging"
             exit 1
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   dmg:
     name: dmg
@@ -224,7 +246,7 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
@@ -267,7 +289,7 @@ jobs:
           merge-multiple: true
       - name: Homebrew cask with this version and the DMG's SHA-256 (when the cask is in the tree)
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           mkdir -p dist
           if [ -f packaging/homebrew/freefall.rb ] && [ -f dist/Freefall-macOS.dmg ]; then
@@ -280,7 +302,11 @@ jobs:
       - name: SBOM (SPDX, from the dependency graph)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/freefall-sbom.spdx.json
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/freefall-sbom.spdx.json; then
+            rm -f dist/freefall-sbom.spdx.json
+            echo "::warning::dependency-graph SBOM is unavailable on $GITHUB_REPOSITORY; continuing without SBOM"
+          fi
       - name: SHA256SUMS
         working-directory: dist
         run: |
@@ -294,10 +320,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
-      - name: Draft release (never published here)
+      - name: Draft release (never published unless workflow_dispatch publish=true)
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PUBLISH: ${{ inputs.publish == true }}
         # Uploads only into a draft: a release that is already published is never changed.
         # The notes are docs/release-notes/<tag>.md when the tree has it (written
         # for the release), else GitHub's generated list of merged pull requests.
@@ -310,6 +337,15 @@ jobs:
               gh release upload "$TAG" dist/* --clobber
               if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes"; fi
               ;;
-            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Freefall $TAG" ;;
+            none)
+              if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+                gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Freefall $TAG"
+              else
+                gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" "${how[@]}" --title "Freefall $TAG"
+              fi
+              ;;
             *) echo "::error::$TAG is already published; not uploading"; exit 1 ;;
           esac
+          if [ "$PUBLISH" = true ]; then
+            gh release edit "$TAG" --draft=false
+          fi
