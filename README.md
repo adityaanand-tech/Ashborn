@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml"><img src="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/adityaanand-tech/freefall/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.2-FF6233" alt="Release v0.3.2"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue" alt="License: Apache-2.0 and MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20silicon-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Linux-x86__64%20AppImage-555555?logo=linux" alt="Linux x86_64">
@@ -40,7 +40,7 @@
 
 > This project was originally improved for Windows from [https://github.com/walidboulanouar/freefall](https://github.com/walidboulanouar/freefall).
 
-- **Free & MIT-licensed.** Bring your own API key, local model, or use the offline **Demo** mode with no key at all.
+- **Free & open-source (`Apache-2.0` / `MIT`).** Ashborn additions are licensed under Apache 2.0; upstream Freefall code remains MIT. Bring your own API key, local model, or use offline **Demo** mode.
 - **Native desktop clients.** Native **Rust / Win32** app on Windows, native **SwiftUI** menu-bar app on macOS, and **Rust / X11+Wayland** AppImage on Linux.
 - **Safe by default.** Background mode keeps your pointer yours, risky actions ask first, password fields are never read, and **Esc Esc** stops everything immediately.
 
@@ -339,4 +339,6 @@ cd app && ./scripts/test.sh
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Optional pointer lane supports [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) (Apache 2.0, run separately).
+Ashborn additions and modifications are licensed under the **Apache License 2.0** — see [LICENSE-APACHE](LICENSE-APACHE) and [NOTICE](NOTICE).
+
+The upstream base from [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) remains licensed under the **MIT License** — see [LICENSE](LICENSE) (`Copyright (c) 2026 Freefall contributors`). Optional pointer lane supports [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) (Apache 2.0, run separately).

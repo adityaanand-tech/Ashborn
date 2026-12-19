@@ -7,13 +7,14 @@ name = "ashborn"
 version = "0.3.2"
 description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, Windows, and Linux"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0 AND MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "Ashborn contributors" }]
 classifiers = [
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: Apache Software License",
   "License :: OSI Approved :: MIT License",
 ]
 # Exact pins on purpose: this tool injects input into your computer, so the
