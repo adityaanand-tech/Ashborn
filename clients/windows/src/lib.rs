@@ -31,6 +31,8 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
+use std::io::{BufRead, IsTerminal, Write};
+
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
@@ -57,8 +59,9 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
-/// The binary: `--fake` runs the fake backends on any OS; otherwise the real
-/// Windows backends (Windows only).
+/// The binary: `--fake` runs the fake backends on any OS; bare launch on an
+/// interactive terminal (e.g. double-clicking `freefall-windows.exe`) opens an
+/// interactive prompt; otherwise runs the requested command or connection check.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = match runner::parse_args(&args) {
@@ -68,6 +71,9 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if args.is_empty() && std::io::stdin().is_terminal() {
+        return run_interactive(&a);
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
@@ -78,6 +84,133 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PromptAction<'a> {
+    Quit,
+    Empty,
+    Run(&'a str),
+}
+
+fn classify_prompt(line: &str) -> PromptAction<'_> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        PromptAction::Empty
+    } else if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+        PromptAction::Quit
+    } else {
+        PromptAction::Run(trimmed)
+    }
+}
+
+fn pause_on_error(msg: &str) {
+    eprintln!("error: {msg}");
+    eprint!("Press Enter to close...");
+    let _ = std::io::stderr().flush();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+}
+
+/// Interactive session when `freefall-windows.exe` is opened directly with no
+/// CLI flags (double-clicked in Explorer or run bare in a terminal).
+fn run_interactive(a: &Args) -> i32 {
+    println!("Windows preview: Freefall plans each task and shows what it would do.");
+    println!("It does not click or type yet.\n");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut ensured = match brain::ensure(&a.brain, &exe, brain::START_WAIT) {
+        Ok(e) => e,
+        Err(e) => {
+            pause_on_error(&explain(e));
+            return 1;
+        }
+    };
+    if let Some(b) = &ensured.started {
+        for note in b.notes() {
+            eprintln!("brain: {note}");
+        }
+    }
+    // Verify the brain connection once upfront so any owner-token or model
+    // disclosure prints right away before asking for tasks.
+    let check_args = Args {
+        brain: ensured.url.clone(),
+        ..a.clone()
+    };
+    let check_hooks = RunHooks {
+        owner_token: ensured.owner_token.clone(),
+        ..RunHooks::fake()
+    };
+    let check = runner::run_with_output(CLIENT_NAME, &check_args, fakes::backends(None).0, check_hooks, |line| {
+        if line != runner::NO_SCREEN_SENT {
+            println!("{line}");
+        }
+    });
+    if let Err(e) = check {
+        let msg = match &mut ensured.started {
+            Some(b) => match b.exited() {
+                Some(why) => format!("{e}\n{why}"),
+                None => e,
+            },
+            None => explain(e),
+        };
+        pause_on_error(&msg);
+        return if msg.starts_with(freefall_client_core::session::ANOTHER_FREEFALL) {
+            freefall_client_core::runner::ANOTHER_FREEFALL_EXIT
+        } else {
+            1
+        };
+    }
+    println!("Freefall is ready. Esc twice stops a task. Type 'exit' or 'quit' to close.\n");
+
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    loop {
+        print!("What should Freefall do? ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let task = match classify_prompt(&line) {
+            PromptAction::Quit => break,
+            PromptAction::Empty => continue,
+            PromptAction::Run(t) => t.to_string(),
+        };
+        // If our bundled brain exited between tasks, start a fresh one.
+        let needs_restart = ensured
+            .started
+            .as_mut()
+            .and_then(|b| b.exited())
+            .inspect(|why| eprintln!("brain: {why}"));
+        if needs_restart.is_some() {
+            ensured = match brain::ensure(&a.brain, &exe, brain::START_WAIT) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("error: {}", explain(e));
+                    continue;
+                }
+            };
+        }
+        let task_args = Args {
+            brain: ensured.url.clone(),
+            text: Some(task),
+            ..a.clone()
+        };
+        let res = real(&task_args, ensured.owner_token.clone(), |l| println!("{l}"));
+        if let Err(e) = res {
+            let msg = match &mut ensured.started {
+                Some(b) => match b.exited() {
+                    Some(why) => format!("{e}\n{why}"),
+                    None => e,
+                },
+                None => explain(e),
+            };
+            eprintln!("error: {msg}");
+        }
+        println!();
+    }
+    0
 }
 
 /// A real run, with the bundled brain started first when none listens
@@ -201,5 +334,14 @@ mod tests {
                 .unwrap_err()
                 .contains("Windows only")
         );
+    }
+
+    #[test]
+    fn interactive_prompt_classifies_empty_quit_and_tasks() {
+        assert_eq!(classify_prompt(""), PromptAction::Empty);
+        assert_eq!(classify_prompt("   \r\n"), PromptAction::Empty);
+        assert_eq!(classify_prompt("exit"), PromptAction::Quit);
+        assert_eq!(classify_prompt("  QUIT\n"), PromptAction::Quit);
+        assert_eq!(classify_prompt("  open notepad \n"), PromptAction::Run("open notepad"));
     }
 }
