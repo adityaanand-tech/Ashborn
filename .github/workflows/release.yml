@@ -24,10 +24,10 @@ on:
         required: false
         default: ""
       publish:
-        description: "Publish the release instead of leaving it as a draft"
+        description: "Publish the release (uncheck to leave as a draft)"
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -76,9 +76,6 @@ jobs:
     needs: version
     runs-on: macos-latest
     timeout-minutes: 90
-    # The signing and notary secrets live in this environment only (Settings,
-    # Environments, release), so no other job or workflow can read them.
-    environment: release
     env:
       HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
       HAS_NOTARY: ${{ secrets.NOTARY_KEY != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER != '' }}
@@ -267,7 +264,7 @@ jobs:
           retention-days: 7
 
   release:
-    name: draft-release
+    name: publish-release
     needs: [version, dmg, appimage, msi]
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
@@ -320,12 +317,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
-      - name: Draft release (never published unless workflow_dispatch publish=true)
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
-          PUBLISH: ${{ inputs.publish == true }}
-        # Uploads only into a draft: a release that is already published is never changed.
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == false }}
         # The notes are docs/release-notes/<tag>.md when the tree has it (written
         # for the release), else GitHub's generated list of merged pull requests.
         run: |
@@ -336,16 +332,16 @@ jobs:
             true)
               gh release upload "$TAG" dist/* --clobber
               if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes"; fi
+              if [ "$DRAFT" != true ]; then gh release edit "$TAG" --draft=false; fi
               ;;
             none)
+              flags=()
+              if [ "$DRAFT" = true ]; then flags+=(--draft); fi
               if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
-                gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Freefall $TAG"
+                gh release create "$TAG" dist/* "${flags[@]}" --verify-tag "${how[@]}" --title "Freefall $TAG"
               else
-                gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" "${how[@]}" --title "Freefall $TAG"
+                gh release create "$TAG" dist/* "${flags[@]}" --target "$GITHUB_SHA" "${how[@]}" --title "Freefall $TAG"
               fi
               ;;
             *) echo "::error::$TAG is already published; not uploading"; exit 1 ;;
           esac
-          if [ "$PUBLISH" = true ]; then
-            gh release edit "$TAG" --draft=false
-          fi
