@@ -259,7 +259,17 @@ const PROVIDERS: &[ProviderPreset] = &[
         key_env: Some("ANTHROPIC_API_KEY"),
     },
     ProviderPreset {
-        label: "Google Gemini (3.5 Flash Lite)",
+        label: "Google Gemini (4 Hydrogen — Accurate)",
+        spec: "gemini:gemini-4-hydrogen",
+        key_env: Some("GEMINI_API_KEY"),
+    },
+    ProviderPreset {
+        label: "Google Gemini (4 Neon — Computer Use)",
+        spec: "gemini-computer-use:gemini-4-neon",
+        key_env: Some("GEMINI_API_KEY"),
+    },
+    ProviderPreset {
+        label: "Google Gemini (3.5 Flash Lite — Fast)",
         spec: "gemini:gemini-3.5-flash-lite",
         key_env: Some("GEMINI_API_KEY"),
     },
@@ -1225,58 +1235,106 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         }
     });
     let draw_shared = Arc::clone(&shared);
-    let draw_cue: DrawCue = Box::new(move |cue| match cue {
-        OverlayCue::Point { x, y } => {
-            win::overlay::show_point(x.round() as i32, y.round() as i32, "Guide");
-        }
-        OverlayCue::Circle { x, y, r, label } => {
-            win::overlay::show_circle(x.round() as i32, y.round() as i32, r.round() as i32, &label);
-        }
-        OverlayCue::Ellipse { x, y, w, h, label } => {
-            win::overlay::show_ellipse(
-                x.round() as i32,
-                y.round() as i32,
-                w.round() as i32,
-                h.round() as i32,
-                &label,
-            );
-        }
-        OverlayCue::Arrow { x1, y1, x2, y2, label } => win::overlay::show_arrow(
-            x1.round() as i32,
-            y1.round() as i32,
-            x2.round() as i32,
-            y2.round() as i32,
-            &label,
-        ),
-        OverlayCue::Line { x1, y1, x2, y2 } => win::overlay::show_line(
-            x1.round() as i32,
-            y1.round() as i32,
-            x2.round() as i32,
-            y2.round() as i32,
-        ),
-        OverlayCue::Box { x, y, w, h, label } => {
-            let left = x.round() as i32;
-            let top = y.round() as i32;
-            win::overlay::show_rect(
-                left,
-                top,
-                left + (w.round() as i32).max(12),
-                top + (h.round() as i32).max(12),
-                &label,
-            );
-        }
-        OverlayCue::Step { k, x, y, label } => {
-            win::overlay::show_step(k, x.round() as i32, y.round() as i32, &label);
-        }
-        OverlayCue::Label { x, y, text } => {
-            win::overlay::show_label(x.round() as i32, y.round() as i32, &text);
-        }
-        OverlayCue::Answer { text } => {
-            if !text.trim().is_empty() {
-                post(hwnd_raw, &draw_shared, UiUpdate::Answer(text));
+    let draw_cue: DrawCue = Box::new(move |cue| {
+        let (inner, id, color, keep) = match cue {
+            OverlayCue::Styled {
+                cue,
+                id,
+                color,
+                keep,
+            } => (*cue, id, color, keep),
+            other => (other, None, None, false),
+        };
+        match inner {
+            OverlayCue::Point { x, y } => {
+                win::overlay::show_point(x.round() as i32, y.round() as i32, "Guide");
             }
+            OverlayCue::Circle { x, y, r, label } => {
+                win::overlay::show_circle_styled(
+                    x.round() as i32,
+                    y.round() as i32,
+                    r.round() as i32,
+                    &label,
+                    id,
+                    color,
+                    keep,
+                );
+            }
+            OverlayCue::Ellipse { x, y, w, h, label } => {
+                win::overlay::show_ellipse_styled(
+                    [
+                        x.round() as i32,
+                        y.round() as i32,
+                        w.round() as i32,
+                        h.round() as i32,
+                    ],
+                    &label,
+                    id,
+                    color,
+                    keep,
+                );
+            }
+            OverlayCue::Arrow { x1, y1, x2, y2, label } => win::overlay::show_arrow_styled(
+                [
+                    x1.round() as i32,
+                    y1.round() as i32,
+                    x2.round() as i32,
+                    y2.round() as i32,
+                ],
+                &label,
+                id,
+                color,
+                keep,
+            ),
+            OverlayCue::Line { x1, y1, x2, y2 } => win::overlay::show_line_styled(
+                [
+                    x1.round() as i32,
+                    y1.round() as i32,
+                    x2.round() as i32,
+                    y2.round() as i32,
+                ],
+                id,
+                color,
+                keep,
+            ),
+            OverlayCue::Stroke { pts, width, marker } => {
+                let ip: Vec<(i32, i32)> = pts
+                    .into_iter()
+                    .map(|(x, y)| (x.round() as i32, y.round() as i32))
+                    .collect();
+                win::overlay::show_stroke(ip, width as f32, marker, id, color, keep);
+            }
+            OverlayCue::Box { x, y, w, h, label } => {
+                let left = x.round() as i32;
+                let top = y.round() as i32;
+                win::overlay::show_rect_styled(
+                    [
+                        left,
+                        top,
+                        left + (w.round() as i32).max(12),
+                        top + (h.round() as i32).max(12),
+                    ],
+                    &label,
+                    id,
+                    color,
+                    keep,
+                );
+            }
+            OverlayCue::Step { k, x, y, label } => {
+                win::overlay::show_step_styled(k, x.round() as i32, y.round() as i32, &label, id, color, keep);
+            }
+            OverlayCue::Label { x, y, text } => {
+                win::overlay::show_label_styled(x.round() as i32, y.round() as i32, &text, id, color, keep);
+            }
+            OverlayCue::Answer { text } => {
+                if !text.trim().is_empty() {
+                    post(hwnd_raw, &draw_shared, UiUpdate::Answer(text));
+                }
+            }
+            OverlayCue::Erase { id: Some(target) } => win::overlay::erase_id(&target),
+            OverlayCue::Erase { id: None } | OverlayCue::Clear => win::overlay::clear(),
+            OverlayCue::Styled { .. } => {}
         }
-        OverlayCue::Erase { .. } | OverlayCue::Clear => win::overlay::clear(),
     });
 
     let hooks = RunHooks {

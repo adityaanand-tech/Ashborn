@@ -145,6 +145,19 @@ pub enum OverlayCue {
         y: f64,
         text: String,
     },
+    /// Styled freehand polyline (`stroke`, `pen`, `marker`).
+    Stroke {
+        pts: Vec<(f64, f64)>,
+        width: f64,
+        marker: bool,
+    },
+    /// Optional style wrapper (`@id`, `color=...`, `keep`) applied to any geometry cue.
+    Styled {
+        cue: Box<OverlayCue>,
+        id: Option<String>,
+        color: Option<[u8; 3]>,
+        keep: bool,
+    },
     Answer {
         text: String,
     },
@@ -1138,9 +1151,43 @@ fn extract_quoted(input: &str) -> (&str, Option<String>, &str) {
     (&input[..start], None, "")
 }
 
+/// Parse a named color (`draw.py` `COLORS`) or `#RRGGBB[AA]` hex token into `[r, g, b]`.
+pub fn parse_overlay_color(raw: &str) -> Option<[u8; 3]> {
+    let val = raw.trim().strip_prefix("color=").unwrap_or(raw.trim()).to_ascii_lowercase();
+    if let Some(hex) = val.strip_prefix('#')
+        && (hex.len() == 6 || hex.len() == 8)
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some([r, g, b]);
+    }
+    match val.as_str() {
+        "red" => Some([235, 64, 52]),
+        "orange" => Some([255, 98, 51]),
+        "yellow" => Some([245, 194, 42]),
+        "green" => Some([52, 199, 89]),
+        "mint" => Some([0, 199, 190]),
+        "teal" => Some([48, 176, 199]),
+        "cyan" => Some([50, 173, 230]),
+        "blue" => Some([0, 122, 255]),
+        "indigo" => Some([88, 86, 214]),
+        "purple" => Some([175, 82, 222]),
+        "pink" => Some([255, 45, 85]),
+        "brown" => Some([162, 132, 94]),
+        "gray" => Some([142, 142, 147]),
+        "white" => Some([255, 255, 255]),
+        "black" => Some([28, 23, 21]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue> {
-    parse_overlay_cue_with_table(raw, mapping, None)
+    match parse_overlay_cue_with_table(raw, mapping, None)? {
+        OverlayCue::Styled { cue, .. } => Some(*cue),
+        other => Some(other),
+    }
 }
 
 fn parse_overlay_cue_with_table(
@@ -1161,11 +1208,22 @@ fn parse_overlay_cue_with_table(
     let (before_q, quoted, after_q) = extract_quoted(rest);
     let label = quoted.unwrap_or_default();
 
-    // Extract optional `@id` from trailing option tokens (ignores `color=...`, `keep`, etc.).
-    let id = after_q
-        .split_whitespace()
-        .chain(before_q.split_whitespace())
-        .find_map(|tok| tok.strip_prefix('@').filter(|s| !s.is_empty()).map(str::to_string));
+    // Extract optional `@id`, `color=...`, `width=N`, and `keep` tokens.
+    let mut id: Option<String> = None;
+    let mut color: Option<[u8; 3]> = None;
+    let mut keep = false;
+    let mut width_opt: Option<f64> = None;
+    for tok in after_q.split_whitespace().chain(before_q.split_whitespace()) {
+        if let Some(name) = tok.strip_prefix('@').filter(|s| !s.is_empty()) {
+            id = Some(name.to_string());
+        } else if let Some(c) = tok.strip_prefix("color=") {
+            color = parse_overlay_color(c);
+        } else if let Some(w) = tok.strip_prefix("width=") {
+            width_opt = w.parse::<f64>().ok().map(|v| v.clamp(1.0, 24.0));
+        } else if tok.eq_ignore_ascii_case("keep") {
+            keep = true;
+        }
+    }
 
     if verb == "erase" {
         return Some(OverlayCue::Erase { id });
@@ -1209,7 +1267,20 @@ fn parse_overlay_cue_with_table(
         .collect();
     let el_rect = tokens.iter().find_map(|t| lookup_el(t));
 
-    match verb.as_str() {
+    let wrap_style = |cue: OverlayCue| -> OverlayCue {
+        if id.is_some() || color.is_some() || keep {
+            OverlayCue::Styled {
+                cue: Box::new(cue),
+                id: id.clone(),
+                color,
+                keep,
+            }
+        } else {
+            cue
+        }
+    };
+
+    let cue = match verb.as_str() {
         "point" if nums.len() >= 2 => {
             let (x, y) = to_pt(nums[0], nums[1]);
             Some(OverlayCue::Point { x, y })
@@ -1274,6 +1345,30 @@ fn parse_overlay_cue_with_table(
             let (x2, y2) = to_pt(nums[2], nums[3]);
             Some(OverlayCue::Line { x1, y1, x2, y2 })
         }
+        "stroke" if nums.len() >= 4 => {
+            let pts: Vec<(f64, f64)> = nums.chunks_exact(2).map(|p| to_pt(p[0], p[1])).collect();
+            Some(OverlayCue::Stroke {
+                pts,
+                width: width_opt.unwrap_or(3.5),
+                marker: false,
+            })
+        }
+        "pen" | "marker" if nums.len() >= 4 => {
+            let mut cx = nums[0];
+            let mut cy = nums[1];
+            let mut pts = vec![to_pt(cx, cy)];
+            for d in nums[2..].chunks_exact(2) {
+                cx += d[0];
+                cy += d[1];
+                pts.push(to_pt(cx, cy));
+            }
+            let is_marker = verb == "marker";
+            Some(OverlayCue::Stroke {
+                pts,
+                width: width_opt.unwrap_or(if is_marker { 14.0 } else { 3.0 }),
+                marker: is_marker,
+            })
+        }
         "highlight" | "box" => {
             if let Some((x, y, w, h)) = el_rect {
                 Some(OverlayCue::Box { x, y, w, h, label })
@@ -1312,7 +1407,8 @@ fn parse_overlay_cue_with_table(
             }
         }
         _ => None,
-    }
+    }?;
+    Some(wrap_style(cue))
 }
 
 #[cfg(test)]
@@ -1481,6 +1577,30 @@ mod tests {
                 w: 120.0,
                 h: 40.0,
                 label: "Save here".into(),
+            })
+        );
+        assert_eq!(parse_overlay_color("blue"), Some([0, 122, 255]));
+        assert_eq!(parse_overlay_color("color=#ff6233aa"), Some([255, 98, 51]));
+        assert_eq!(
+            parse_overlay_cue_with_table("circle 10 20 15 @c1 color=green keep", Some(&m), None),
+            Some(OverlayCue::Styled {
+                cue: Box::new(OverlayCue::Circle {
+                    x: 21.0,
+                    y: 41.0,
+                    r: 30.0,
+                    label: String::new(),
+                }),
+                id: Some("c1".into()),
+                color: Some([52, 199, 89]),
+                keep: true,
+            })
+        );
+        assert_eq!(
+            parse_overlay_cue("marker 10 20 30 0 0 10 width=12", Some(&m)),
+            Some(OverlayCue::Stroke {
+                pts: vec![(21.0, 41.0), (81.0, 41.0), (81.0, 61.0)],
+                width: 12.0,
+                marker: true,
             })
         );
     }

@@ -3,6 +3,7 @@
 //! Uses `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` and
 //! `WDA_EXCLUDEFROMCAPTURE` so the prompt never steals keyboard focus from the
 //! user's active app and never appears inside Ashborn screenshots.
+//! DPI-scaled, positioned on the active window's monitor work area, with hover states.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,38 +11,73 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
-    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, HFONT, InvalidateRect,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HFONT,
+    InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetSystemMetrics, KillTimer, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_DISPLAY_AFFINITY, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, KillTimer, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WINDOW_DISPLAY_AFFINITY, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const TIMER_TICK: usize = 1;
 const MA_NOACTIVATE: isize = 3;
-const PILL_W: i32 = 420;
-const PILL_H: i32 = 132;
-const PILL_TOP_MARGIN: i32 = 28;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const BASE_PILL_W: i32 = 420;
+const BASE_PILL_H: i32 = 132;
+const BASE_TOP_MARGIN: i32 = 24;
 const DEFAULT_TIMEOUT_S: u32 = 25;
 
-// Matches Ashborn's light warm design tokens.
+// Matches Ashborn's light warm design tokens (COLORREF is BGR).
 const COL_BG: u32 = 0x00FF_FFFF;
 const COL_BORDER: u32 = 0x00E4_DDD6;
 const COL_TEXT: u32 = 0x001C_1715;
 const COL_MUTED: u32 = 0x006A_635E;
-const COL_CORAL: u32 = 0x0033_62FF; // RGB(255, 98, 51) in BGR
+const COL_CORAL: u32 = 0x0033_62FF; // RGB(255, 98, 51)
+const COL_CORAL_HOVER: u32 = 0x0022_52EC;
 const COL_CORAL_DARK: u32 = 0x0026_51E0;
 const COL_DENY_BG: u32 = 0x00F6_F3F0;
+const COL_DENY_HOVER: u32 = 0x00EC_E6E0;
+
+#[repr(C)]
+struct TrackMouseEventData {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: HWND,
+    dw_hover_time: u32,
+}
+
+const TME_LEAVE: u32 = 0x0000_0002;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn TrackMouseEvent(event_track: *mut TrackMouseEventData) -> i32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverBtn {
+    None,
+    Allow,
+    Deny,
+}
+
+#[inline]
+fn sc(px: i32, dpi: u32) -> i32 {
+    ((px as f32) * (dpi.max(96) as f32 / 96.0)).round() as i32
+}
 
 struct PillState {
     summary: String,
     deadline: Instant,
+    dpi: u32,
+    hover: HoverBtn,
+    tracking: bool,
     allow_rect: RECT,
     deny_rect: RECT,
     tx: Option<mpsc::Sender<bool>>,
@@ -100,18 +136,46 @@ fn make_font(height: i32, weight: i32) -> HFONT {
     }
 }
 
+/// Center `(pill_w, pill_h)` horizontally inside the active window's monitor work area.
+fn active_monitor_origin(pill_w: i32, top_margin: i32) -> (i32, i32, u32) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let dpi = if !fg.0.is_null() {
+            let d = GetDpiForWindow(fg);
+            if d == 0 { 96 } else { d }
+        } else {
+            96
+        };
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(pill_w);
+            let left = work.left + (work_w - pill_w) / 2;
+            let top = work.top + top_margin;
+            return (left, top, dpi);
+        }
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(pill_w + 40);
+        ((screen_w - pill_w) / 2, top_margin, dpi)
+    }
+}
+
 unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
     let mut ps = PAINTSTRUCT::default();
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let s = |v: i32| sc(v, st.dpi);
 
     unsafe {
         let bg = CreateSolidBrush(COLORREF(COL_BG));
         let border = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
         let old_b = SelectObject(dc, bg.into());
         let old_p = SelectObject(dc, border.into());
-        let _ = RoundRect(dc, 0, 0, rc.right, rc.bottom, 18, 18);
+        let _ = RoundRect(dc, 0, 0, rc.right, rc.bottom, s(18), s(18));
         SelectObject(dc, old_p);
         SelectObject(dc, old_b);
         let _ = DeleteObject(border.into());
@@ -120,10 +184,10 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
         // Left coral accent bar.
         let accent = CreateSolidBrush(COLORREF(COL_CORAL));
         let bar = RECT {
-            left: 14,
-            top: 16,
-            right: 18,
-            bottom: 34,
+            left: s(14),
+            top: s(16),
+            right: s(18),
+            bottom: s(34),
         };
         let _ = FillRect(dc, &bar, accent);
         let _ = DeleteObject(accent.into());
@@ -136,10 +200,10 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
         let title = "Ashborn Safety Check";
         let mut wtitle = wide(title);
         let mut trc = RECT {
-            left: 26,
-            top: 14,
-            right: rc.right - 68,
-            bottom: 36,
+            left: s(26),
+            top: s(14),
+            right: rc.right - s(68),
+            bottom: s(36),
         };
         let _ = DrawTextW(
             dc,
@@ -152,10 +216,10 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
         let mut wrem = wide(&rem);
         SetTextColor(dc, COLORREF(COL_MUTED));
         let mut rrc = RECT {
-            left: rc.right - 62,
-            top: 14,
-            right: rc.right - 16,
-            bottom: 36,
+            left: rc.right - s(62),
+            top: s(14),
+            right: rc.right - s(16),
+            bottom: s(36),
         };
         let _ = DrawTextW(
             dc,
@@ -169,10 +233,10 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
         SetTextColor(dc, COLORREF(COL_TEXT));
         let mut wbody = wide(&st.summary);
         let mut brc = RECT {
-            left: 16,
-            top: 42,
-            right: rc.right - 16,
-            bottom: 84,
+            left: s(16),
+            top: s(42),
+            right: rc.right - s(16),
+            bottom: rc.bottom - s(48),
         };
         let _ = DrawTextW(
             dc,
@@ -181,8 +245,13 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
             windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0x0000_8010), // WORDBREAK | END_ELLIPSIS
         );
 
-        // Deny button (neutral outline).
-        let deny_br = CreateSolidBrush(COLORREF(COL_DENY_BG));
+        // Deny button (neutral outline with hover tint).
+        let deny_col = if st.hover == HoverBtn::Deny {
+            COL_DENY_HOVER
+        } else {
+            COL_DENY_BG
+        };
+        let deny_br = CreateSolidBrush(COLORREF(deny_col));
         let deny_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_BORDER));
         let ob = SelectObject(dc, deny_br.into());
         let op = SelectObject(dc, deny_pen.into());
@@ -192,16 +261,21 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
             st.deny_rect.top,
             st.deny_rect.right,
             st.deny_rect.bottom,
-            10,
-            10,
+            s(10),
+            s(10),
         );
         SelectObject(dc, op);
         SelectObject(dc, ob);
         let _ = DeleteObject(deny_pen.into());
         let _ = DeleteObject(deny_br.into());
 
-        // Allow button (coral primary).
-        let allow_br = CreateSolidBrush(COLORREF(COL_CORAL));
+        // Allow button (coral primary with hover tint).
+        let allow_col = if st.hover == HoverBtn::Allow {
+            COL_CORAL_HOVER
+        } else {
+            COL_CORAL
+        };
+        let allow_br = CreateSolidBrush(COLORREF(allow_col));
         let allow_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_CORAL_DARK));
         let ob = SelectObject(dc, allow_br.into());
         let op = SelectObject(dc, allow_pen.into());
@@ -211,8 +285,8 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
             st.allow_rect.top,
             st.allow_rect.right,
             st.allow_rect.bottom,
-            10,
-            10,
+            s(10),
+            s(10),
         );
         SelectObject(dc, op);
         SelectObject(dc, ob);
@@ -228,7 +302,7 @@ unsafe fn draw_pill(hwnd: HWND, st: &PillState) {
             dc,
             &mut wdeny[..deny_lbl.encode_utf16().count()],
             &mut drc,
-            windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0x0000_0025), // CENTER | VCENTER | SINGLELINE
+            windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0x0000_0025),
         );
 
         SetTextColor(dc, COLORREF(0x00FF_FFFF));
@@ -253,6 +327,47 @@ extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
         WM_PAINT if !ptr.is_null() => {
             unsafe { draw_pill(hwnd, &*ptr) };
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if !ptr.is_null() => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let st = unsafe { &mut *ptr };
+            if !st.tracking {
+                let mut tme = TrackMouseEventData {
+                    cb_size: std::mem::size_of::<TrackMouseEventData>() as u32,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+                    st.tracking = true;
+                }
+            }
+            let next = if pt_in_rect(&st.allow_rect, x, y) {
+                HoverBtn::Allow
+            } else if pt_in_rect(&st.deny_rect, x, y) {
+                HoverBtn::Deny
+            } else {
+                HoverBtn::None
+            };
+            if next != st.hover {
+                st.hover = next;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG if !ptr.is_null() => {
+            let st = unsafe { &mut *ptr };
+            st.tracking = false;
+            if st.hover != HoverBtn::None {
+                st.hover = HoverBtn::None;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN if !ptr.is_null() => {
@@ -325,8 +440,11 @@ pub fn ask(summary: &str, timeout_s: Option<u32>) -> bool {
             };
             unsafe { RegisterClassW(&wc) };
 
-            let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(PILL_W + 40);
-            let left = (screen_w - PILL_W) / 2;
+            let (_, _, raw_dpi) = active_monitor_origin(BASE_PILL_W, BASE_TOP_MARGIN);
+            let dpi = raw_dpi.max(96);
+            let pill_w = sc(BASE_PILL_W, dpi);
+            let pill_h = sc(BASE_PILL_H, dpi);
+            let (left, top, _) = active_monitor_origin(pill_w, sc(BASE_TOP_MARGIN, dpi));
             let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let hwnd = match unsafe {
                 CreateWindowExW(
@@ -335,9 +453,9 @@ pub fn ask(summary: &str, timeout_s: Option<u32>) -> bool {
                     PCWSTR::null(),
                     WS_POPUP,
                     left,
-                    PILL_TOP_MARGIN,
-                    PILL_W,
-                    PILL_H,
+                    top,
+                    pill_w,
+                    pill_h,
                     None,
                     None,
                     Some(instance),
@@ -354,22 +472,25 @@ pub fn ask(summary: &str, timeout_s: Option<u32>) -> bool {
             let state = Box::new(PillState {
                 summary,
                 deadline: Instant::now() + timeout,
+                dpi,
+                hover: HoverBtn::None,
+                tracking: false,
                 deny_rect: RECT {
-                    left: PILL_W - 188,
-                    top: PILL_H - 42,
-                    right: PILL_W - 106,
-                    bottom: PILL_H - 12,
+                    left: pill_w - sc(188, dpi),
+                    top: pill_h - sc(42, dpi),
+                    right: pill_w - sc(106, dpi),
+                    bottom: pill_h - sc(12, dpi),
                 },
                 allow_rect: RECT {
-                    left: PILL_W - 98,
-                    top: PILL_H - 42,
-                    right: PILL_W - 16,
-                    bottom: PILL_H - 12,
+                    left: pill_w - sc(98, dpi),
+                    top: pill_h - sc(42, dpi),
+                    right: pill_w - sc(16, dpi),
+                    bottom: pill_h - sc(12, dpi),
                 },
                 tx: Some(tx),
-                font_title: make_font(-14, FW_BOLD.0 as i32),
-                font_body: make_font(-13, FW_NORMAL.0 as i32),
-                font_btn: make_font(-13, FW_SEMIBOLD.0 as i32),
+                font_title: make_font(-sc(14, dpi), FW_BOLD.0 as i32),
+                font_body: make_font(-sc(13, dpi), FW_NORMAL.0 as i32),
+                font_btn: make_font(-sc(13, dpi), FW_SEMIBOLD.0 as i32),
             });
             unsafe {
                 let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(0x11));

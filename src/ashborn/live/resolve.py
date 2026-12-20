@@ -243,7 +243,8 @@ class ProviderGrounder:
             else f"in screenshot pixels (the screenshot is {frame.width}x{frame.height})"
         )
         prompt = (
-            f"Click the center of: {target}.\n"
+            f"Target UI element to locate: {target}.\n"
+            f"Pick the exact visual center of the clickable/editable control (icon, button, link, tab, row, or input box).\n"
             f'Reply with exactly one line `click X Y` {units}, or `say "not found"` if it is not visible.'
         )
         msgs = [
@@ -397,17 +398,24 @@ class Resolver:
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             pt = None
-            try:
-                async with asyncio.timeout(15):
-                    pt = await self.grounder.locate(target, frame)
-            except Exception as exc:
-                import sys
+            use_fallback_only = getattr(self, "_vision_fallback_active", False)
+            if not use_fallback_only:
+                try:
+                    async with asyncio.timeout(12):
+                        pt = await self.grounder.locate(target, frame)
+                except Exception as exc:
+                    import sys
 
-                print(
-                    f"grounder failed ({self.grounder.name}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True
-                )
+                    print(
+                        f"grounder failed ({self.grounder.name}): {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if self.grounder.spec.startswith("gemini-computer-use:"):
+                        self._vision_fallback_active = True
             # If native gemini-computer-use fails (e.g. model lacks computerUse tool),
-            # fall back once to plain vision pointing on the same Gemini key/model.
+            # switch permanently for this session to plain vision pointing on the same
+            # Gemini key/model so future clicks never pay a wasted failing round-trip.
             if pt is None and self.grounder.spec.startswith("gemini-computer-use:"):
                 fb_spec = "gemini:" + self.grounder.spec.split(":", 1)[1]
                 try:
@@ -415,7 +423,7 @@ class Resolver:
                     if fb is None:
                         fb = ProviderGrounder(fb_spec, getattr(self.grounder, "_config", None))
                         self._vision_fallback = fb
-                    async with asyncio.timeout(15):
+                    async with asyncio.timeout(12):
                         pt = await fb.locate(target, frame)
                 except Exception as exc:
                     import sys
@@ -427,8 +435,11 @@ class Resolver:
                     )
             if pt:
                 self.stats["grounder"] += 1
-                return Found(
-                    pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.7
+                via = (
+                    f"grounder:{getattr(self, '_vision_fallback', self.grounder).name}"
+                    if getattr(self, "_vision_fallback_active", False)
+                    else f"grounder:{self.grounder.name}"
                 )
+                return Found(pt[0], pt[1], target, via, (time.perf_counter() - t0) * 1000, 0.7)
         self.stats["miss"] += 1
         return None

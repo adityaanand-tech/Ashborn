@@ -93,3 +93,77 @@ def test_live_wait_for_fresh_focus_waits_for_post_click_ax_focus():
     asyncio.run(agent._wait_for_fresh_focus('type "Zee News"'))
     assert _time.monotonic() - t1 < 0.25
 
+
+def test_default_grounder_and_live_media_resolution(monkeypatch):
+    from ashborn.config import Config
+    from ashborn.live.gemini import GeminiLiveBackend
+
+    assert Config().grounder == "gemini:gemini-3.5-flash-lite"
+
+    monkeypatch.delenv("ASHBORN_LIVE_MEDIA_RES", raising=False)
+    b = GeminiLiveBackend(api_key="test-key")
+    assert b.config.media_resolution == "MEDIA_RESOLUTION_MEDIUM"
+
+    monkeypatch.setenv("ASHBORN_LIVE_MEDIA_RES", "MEDIA_RESOLUTION_HIGH")
+    b_hi = GeminiLiveBackend(api_key="test-key")
+    assert b_hi.config.media_resolution == "MEDIA_RESOLUTION_HIGH"
+
+
+def test_resolver_caches_vision_fallback_after_computer_use_error():
+    from ashborn.live.resolve import Resolver
+
+    class _FailingCU:
+        spec = "gemini-computer-use:gemini-3.5-flash-lite"
+        name = spec
+        _config = None
+
+        def __init__(self):
+            self.calls = 0
+
+        async def locate(self, target, frame):
+            self.calls += 1
+            raise RuntimeError("tool unsupported")
+
+    class _WorkingVision:
+        name = "gemini:gemini-3.5-flash-lite"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def locate(self, target, frame):
+            self.calls += 1
+            return (321, 123)
+
+    cu = _FailingCU()
+    fb = _WorkingVision()
+    frame = Frame(jpeg=b"img", width=1280, height=720, t=0.0, seq=1)
+    r = Resolver(ax_query=None, grounder=cu, frame=lambda: frame)
+    r._vision_fallback = fb
+
+    f1 = asyncio.run(r.find("Search button"))
+    f2 = asyncio.run(r.find("Play button"))
+    assert (f1.x, f1.y) == (321, 123)
+    assert (f2.x, f2.y) == (321, 123)
+    assert f1.via == "grounder:gemini:gemini-3.5-flash-lite"
+    # Second click skips the broken computer-use endpoint entirely.
+    assert cu.calls == 1
+    assert fb.calls == 2
+
+
+def test_load_config_auto_wires_decider_to_gemini_when_only_gemini_key_is_set(monkeypatch, tmp_path):
+    from ashborn.config import load_config
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ASHBORN_DECIDER", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    cfg_file = tmp_path / "cfg.toml"
+    cfg_file.write_text('provider = "gemini:gemini-4-hydrogen"\n', encoding="utf-8")
+    cfg = load_config(cfg_file)
+    assert cfg.decider == "structured:gemini:gemini-3.5-flash-lite"
+    assert cfg.turns_for("drive") == 20
+
+    # Local planner still stays local.
+    local_cfg = tmp_path / "local.toml"
+    local_cfg.write_text('provider = "fake:demo"\n', encoding="utf-8")
+    assert load_config(local_cfg).decider == "local"
+

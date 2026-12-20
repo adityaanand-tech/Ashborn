@@ -66,12 +66,12 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_ten_turns_and_other_modes_keep_six():
+def test_drive_gets_twenty_turns_and_other_modes_keep_ten():
     cfg = Config()
-    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 10)
-    assert cfg.turns_for("drive") == 10
+    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (10, 20)
+    assert cfg.turns_for("drive") == 20
     for mode in ("dry-run", "background", "guide"):
-        assert cfg.turns_for(mode) == 6
+        assert cfg.turns_for(mode) == 10
 
 
 @pytest.mark.parametrize("turns", [1, 4, 6, 25])
@@ -109,9 +109,9 @@ def _session(mode, **cfg):
 @pytest.mark.parametrize(
     "mode, cfg, turns",
     [
-        ("drive", {}, 10),
-        ("background", {}, 6),
-        ("dry-run", {}, 6),
+        ("drive", {}, 20),
+        ("background", {}, 10),
+        ("dry-run", {}, 10),
         ("drive", {"max_turns": 5}, 5),
         ("background", {"max_turns": 12}, 12),
     ],
@@ -137,11 +137,11 @@ def test_the_repeat_detector_still_stops_a_ten_turn_run_at_turn_three():
     assert len(provider.calls) == 3 and _clicks(backend) == 2
 
 
-def test_a_run_that_keeps_changing_the_screen_stops_at_ten_turns():
+def test_a_run_that_keeps_changing_the_screen_stops_at_twenty_turns():
     brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
-    assert result.status == "max_turns" and result.turns == 10 and _clicks(backend) == 10
+    assert result.status == "max_turns" and result.turns == 20 and _clicks(backend) == 20
 
 
 def test_esc_twice_stops_a_ten_turn_run():

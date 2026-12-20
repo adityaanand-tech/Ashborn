@@ -65,10 +65,15 @@ class GeminiLiveBackend:
         silence_ms: int | None = 300,
         proactive_video: bool = False,
         thinking_level: str | None = None,
-        media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+        media_resolution: str | None = None,
     ):
+        import os
+
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+        if media_resolution is None:
+            env_res = os.environ.get("ASHBORN_LIVE_MEDIA_RES", "").strip().upper()
+            media_resolution = env_res or "MEDIA_RESOLUTION_MEDIUM"
         self.model = model.removeprefix("models/")
         self.name = f"gemini-live:{self.model}"
         self._key = api_key

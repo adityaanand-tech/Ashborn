@@ -381,6 +381,7 @@ pub fn run_live_session(
             output(format!("log: {}", c.log[log_idx]));
             log_idx += 1;
         }
+        let mut saw_result = false;
         while res_idx < c.results.len() {
             let r = &c.results[res_idx];
             output(format!(
@@ -390,6 +391,17 @@ pub fn run_live_session(
                 r.error.as_deref().unwrap_or_default()
             ));
             res_idx += 1;
+            saw_result = true;
+        }
+        // After any action completes, capture and report focus almost immediately
+        // (brief UI settle) instead of waiting up to 1s for the next idle tick.
+        if saw_result {
+            if let Some(t) = Instant::now().checked_sub(frame_interval - Duration::from_millis(120)) {
+                last_frame = last_frame.min(t);
+            }
+            if let Some(t) = Instant::now().checked_sub(focus_interval - Duration::from_millis(80)) {
+                last_focus = last_focus.min(t);
+            }
         }
         if last_frame.elapsed() >= frame_interval {
             last_frame = Instant::now();

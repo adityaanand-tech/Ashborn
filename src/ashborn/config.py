@@ -179,8 +179,8 @@ def check_base_url(vendor: str, url: str) -> None:
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
 # The repeat detector and Esc twice still stop a run that goes nowhere.
-DEFAULT_MAX_TURNS = 6
-DRIVE_MAX_TURNS = 10
+DEFAULT_MAX_TURNS = 10
+DRIVE_MAX_TURNS = 20
 
 
 @dataclass
@@ -265,7 +265,7 @@ class Config:
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
-    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    grounder: str = "gemini:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -614,6 +614,24 @@ def load_config(
     from .safety.egress import keep_local
 
     cfg.kept_local = keep_local(cfg)
+    # When the user didn't explicitly pin a decider or grounder, match them
+    # to the active hosted planner's vendor if that vendor has an API key so
+    # Live `check(...)`, grounding, and semantic verification work out of the box
+    # without sending data to an unconfigured company.
+    p_vendor, p_model = split_spec(cfg.provider)
+    if p_vendor == "gemini" and cfg.api_key("gemini"):
+        if "decider" not in cfg.named and cfg.decider in ("local", "openai:gpt-6-luna") and not cfg.api_key("openai"):
+            cfg.decider = "structured:gemini:gemini-3.5-flash-lite"
+        if "grounder" not in cfg.named and not cfg.grounder:
+            cfg.grounder = "gemini:gemini-3.5-flash-lite"
+    elif p_vendor in ("anthropic", "openrouter") and cfg.api_key(p_vendor):
+        if "decider" not in cfg.named and cfg.decider == "openai:gpt-6-luna" and not cfg.api_key("openai"):
+            cfg.decider = f"structured:{p_vendor}:{p_model}"
+        if "grounder" not in cfg.named and cfg.grounder.startswith("gemini:") and not cfg.api_key("gemini"):
+            cfg.grounder = f"{p_vendor}:{p_model}"
+    elif p_vendor == "openai" and cfg.api_key("openai"):
+        if "grounder" not in cfg.named and cfg.grounder.startswith("gemini:") and not cfg.api_key("gemini"):
+            cfg.grounder = f"openai:{p_model}"
     return cfg
 
 
