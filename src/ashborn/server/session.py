@@ -1030,7 +1030,7 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
+        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) in ("macos", "windows"):
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)

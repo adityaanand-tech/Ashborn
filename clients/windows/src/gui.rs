@@ -1942,6 +1942,8 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
     let disabled = (dis.item_state & ODS_DISABLED_FLAG) != 0;
     let pressed = (dis.item_state & ODS_SELECTED_FLAG) != 0;
     let r = dis.rc_item;
+    let dpi = c.shared.dpi.load(Ordering::Relaxed) as u32;
+    let s = |v: i32| sc(v, dpi);
 
     unsafe {
         // Circular Canopy Mic button inside Ask field.
@@ -1960,12 +1962,12 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             } else {
                 0.0
             };
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
             if listening && level > 0.05 {
-                let cx = (r.left + r.right) / 2;
-                let cy = (r.top + r.bottom) / 2;
                 let max_rad = ((r.right - r.left) / 2).max(1);
                 let pulse = (max_rad as f32 * (0.72 + level * 0.28)).round() as i32;
-                let ppen = CreatePen(PS_SOLID, 2, COL_CANOPY);
+                let ppen = CreatePen(PS_SOLID, s(2).max(1), COL_CANOPY);
                 let pbr = CreateSolidBrush(COL_CANOPY_SOFT);
                 let pop = SelectObject(dis.hdc, ppen.into());
                 let pob = SelectObject(dis.hdc, pbr.into());
@@ -1978,15 +1980,15 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             let (bg, border, fg) = if listening {
                 (COL_CANOPY, COL_CANOPY_DEEP, COL_SURFACE)
             } else if pressed {
-                (COL_CANOPY_SOFT, COL_CANOPY, COL_CANOPY)
+                (COL_CANOPY_SOFT, COL_CANOPY, COL_CANOPY_DEEP)
             } else {
-                (COL_SUNKEN, COL_CANOPY, COL_CANOPY)
+                (COL_SURFACE, COL_CANOPY, COL_CANOPY)
             };
             let pen = CreatePen(PS_SOLID, 1, border);
             let brush = CreateSolidBrush(bg);
             let op = SelectObject(dis.hdc, pen.into());
             let ob = SelectObject(dis.hdc, brush.into());
-            let pad_i = if listening { 3 } else { 1 };
+            let pad_i = if listening { s(3) } else { s(1) };
             let _ = Ellipse(
                 dis.hdc,
                 r.left + pad_i,
@@ -1999,18 +2001,17 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             let _ = DeleteObject(pen.into());
             let _ = DeleteObject(brush.into());
 
-            // Draw mic capsule or stop square cleanly in vector GDI.
+            // Draw mic capsule or stop square cleanly in DPI-scaled vector GDI.
             let g_pen = CreatePen(PS_SOLID, 1, fg);
             let g_brush = CreateSolidBrush(fg);
             let op2 = SelectObject(dis.hdc, g_pen.into());
             let ob2 = SelectObject(dis.hdc, g_brush.into());
-            let cx = (r.left + r.right) / 2;
-            let cy = (r.top + r.bottom) / 2;
             if listening {
-                let _ = RoundRect(dis.hdc, cx - 4, cy - 4, cx + 4, cy + 4, 2, 2);
+                let hs = s(4).max(3);
+                let _ = RoundRect(dis.hdc, cx - hs, cy - hs, cx + hs, cy + hs, s(2), s(2));
             } else {
-                let _ = RoundRect(dis.hdc, cx - 3, cy - 6, cx + 3, cy + 2, 4, 4);
-                let _ = RoundRect(dis.hdc, cx - 1, cy + 2, cx + 1, cy + 6, 1, 1);
+                let _ = RoundRect(dis.hdc, cx - s(3), cy - s(6), cx + s(3), cy + s(2), s(4), s(4));
+                let _ = RoundRect(dis.hdc, cx - s(1), cy + s(2), cx + s(1), cy + s(6), s(1), s(1));
             }
             SelectObject(dis.hdc, op2);
             SelectObject(dis.hdc, ob2);
@@ -2027,13 +2028,18 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             FillRect(dis.hdc, &r, outer);
             let _ = DeleteObject(outer.into());
             if selected {
-                fill_round_rect(dis.hdc, r, 10, COL_SURFACE, Some(COL_HAIRLINE_STRONG));
+                let border = if idx == 2 { COL_CANOPY } else { COL_HAIRLINE_STRONG };
+                fill_round_rect(dis.hdc, r, s(10), COL_SURFACE, Some(border));
             } else if pressed {
-                fill_round_rect(dis.hdc, r, 10, COL_HAIRLINE, None);
+                fill_round_rect(dis.hdc, r, s(10), COL_HAIRLINE, None);
             }
             let title = MODES.get(idx).map(|m| m.title).unwrap_or("");
             let font = if selected { c.font_label } else { c.font_body };
-            let col = if selected { COL_INK } else { COL_INK2 };
+            let col = if selected {
+                if idx == 2 { COL_CANOPY_DEEP } else { COL_INK }
+            } else {
+                COL_INK2
+            };
             draw_text_line(
                 dis.hdc,
                 title,
@@ -2057,7 +2063,7 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             } else {
                 COL_CANOPY
             };
-            fill_round_rect(dis.hdc, r, 12, bg, None);
+            fill_round_rect(dis.hdc, r, s(12), bg, None);
             draw_text_line(
                 dis.hdc,
                 "Ask",
@@ -2081,22 +2087,25 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
             } else {
                 (COL_SURFACE, COL_HAIRLINE_STRONG, COL_INK, COL_CUTAWAY)
             };
-            fill_round_rect(dis.hdc, r, 18, bg, Some(border));
-            // Red square glyph on left of "Stop"
+            fill_round_rect(dis.hdc, r, s(16), bg, Some(border));
+            // DPI-scaled red square glyph on left of "Stop"
             let sq_pen = CreatePen(PS_SOLID, 1, sq_col);
             let sq_brush = CreateSolidBrush(sq_col);
             let op = SelectObject(dis.hdc, sq_pen.into());
             let ob = SelectObject(dis.hdc, sq_brush.into());
-            let _ = RoundRect(dis.hdc, r.left + 10, r.top + 8, r.left + 17, r.top + 15, 2, 2);
+            let cy = (r.top + r.bottom) / 2;
+            let sq_s = s(3).max(2);
+            let sq_x = r.left + s(13);
+            let _ = RoundRect(dis.hdc, sq_x - sq_s, cy - sq_s, sq_x + sq_s, cy + sq_s, s(2), s(2));
             SelectObject(dis.hdc, op);
             SelectObject(dis.hdc, ob);
             let _ = DeleteObject(sq_pen.into());
             let _ = DeleteObject(sq_brush.into());
 
             let tr = RECT {
-                left: r.left + 18,
+                left: r.left + s(18),
                 top: r.top,
-                right: r.right - 4,
+                right: r.right - s(4),
                 bottom: r.bottom,
             };
             draw_text_line(
@@ -2126,7 +2135,7 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
                 };
                 let border = if open { COL_CANOPY } else { COL_HAIRLINE_STRONG };
                 let fg = if open { COL_CANOPY_DEEP } else { COL_INK2 };
-                fill_round_rect(dis.hdc, r, 12, bg, Some(border));
+                fill_round_rect(dis.hdc, r, s(12), bg, Some(border));
                 draw_text_line(
                     dis.hdc,
                     if open { "Done" } else { "Settings" },
@@ -2143,7 +2152,7 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
                 fill_round_rect(
                     dis.hdc,
                     r,
-                    10,
+                    s(10),
                     if pressed { COL_HAIRLINE } else { COL_SURFACE },
                     Some(COL_HAIRLINE_STRONG),
                 );
@@ -2164,7 +2173,7 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
                 fill_round_rect(
                     dis.hdc,
                     r,
-                    10,
+                    s(10),
                     if pressed { COL_HAIRLINE } else { COL_SURFACE },
                     Some(COL_CANOPY),
                 );
@@ -2223,14 +2232,8 @@ fn draw_hairline(hdc: HDC, left: i32, right: i32, y: i32) {
     }
 }
 
-fn draw_keycap(hdc: HDC, label: &str, x: i32, y: i32, w: i32, font: HFONT) -> i32 {
-    let r = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + 19,
-    };
-    fill_round_rect(hdc, r, 6, COL_SURFACE, Some(COL_HAIRLINE_STRONG));
+fn draw_keycap(hdc: HDC, label: &str, r: RECT, radius: i32, font: HFONT) -> i32 {
+    fill_round_rect(hdc, r, radius, COL_SURFACE, Some(COL_HAIRLINE_STRONG));
     draw_text_line(
         hdc,
         label,
@@ -2239,7 +2242,7 @@ fn draw_keycap(hdc: HDC, label: &str, x: i32, y: i32, w: i32, font: HFONT) -> i3
         COL_INK2,
         DT_CENTER_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
     );
-    x + w
+    r.right
 }
 
 fn paint_window(hwnd: HWND, c: &Controls) {
@@ -2296,20 +2299,30 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             .lock()
             .map(|g| g.clone())
             .unwrap_or((StatusTone::Connecting, "Connecting".into()));
-        let dot_col = match tone {
-            StatusTone::Ready => COL_LANDED,
-            StatusTone::Busy => COL_CANOPY,
-            StatusTone::Connecting => COL_HOLD,
-            StatusTone::Error => COL_CUTAWAY,
+        let (dot_col, pill_bg, pill_fg) = match tone {
+            StatusTone::Ready => (COL_LANDED, rgb(232, 248, 241), rgb(18, 114, 76)),
+            StatusTone::Busy => (COL_CANOPY, COL_CANOPY_SOFT, COL_CANOPY_DEEP),
+            StatusTone::Connecting => (COL_HOLD, rgb(254, 246, 224), rgb(153, 102, 0)),
+            StatusTone::Error => (COL_CUTAWAY, COL_CUTAWAY_SOFT, COL_CUTAWAY),
         };
-        let status_right = w - pad - 76;
-        let status_left = (status_right - 110).max(160);
+        let status_right = w - pad - s(76);
+        let status_left = (status_right - s(106)).max(s(146));
+        let pill_r = RECT {
+            left: status_left,
+            top: s(14),
+            right: status_right,
+            bottom: s(36),
+        };
+        fill_round_rect(hdc, pill_r, s(18), pill_bg, None);
         unsafe {
             let dot_pen = CreatePen(PS_SOLID, 1, dot_col);
             let dot_brush = CreateSolidBrush(dot_col);
             let op = SelectObject(hdc, dot_pen.into());
             let ob = SelectObject(hdc, dot_brush.into());
-            let _ = Ellipse(hdc, status_left, 22, status_left + 7, 29);
+            let ds = s(7).max(5);
+            let dy = (pill_r.top + pill_r.bottom - ds) / 2;
+            let dx = pill_r.left + s(9);
+            let _ = Ellipse(hdc, dx, dy, dx + ds, dy + ds);
             SelectObject(hdc, op);
             SelectObject(hdc, ob);
             let _ = DeleteObject(dot_pen.into());
@@ -2319,55 +2332,83 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             hdc,
             &status_word,
             RECT {
-                left: status_left + 12,
-                top: 13,
-                right: status_right,
-                bottom: 37,
+                left: pill_r.left + s(20),
+                top: pill_r.top,
+                right: pill_r.right - s(8),
+                bottom: pill_r.bottom,
             },
             c.font_caption,
-            COL_INK2,
+            pill_fg,
             DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL | DT_END_ELLIPSIS_VAL,
         );
 
-        // 2. Ask field sunken box (`#F2F3F5`)
+        // 2. Ask field sunken box (`#F2F3F5`, coral outline when listening/Live)
+        let ask_border = if c.shared.listening.load(Ordering::Relaxed) {
+            COL_CANOPY
+        } else {
+            COL_HAIRLINE_STRONG
+        };
         fill_round_rect(
             hdc,
             RECT {
                 left: pad,
-                top: 48,
+                top: s(48),
                 right: w - pad,
-                bottom: 90,
+                bottom: s(90),
             },
-            14,
+            s(16),
             COL_SUNKEN,
-            Some(COL_HAIRLINE_STRONG),
+            Some(ask_border),
         );
 
         // 3. Talk hint + Keycaps (`Components.Keycap`)
-        let hint_y = 98;
+        let hint_y = s(98);
+        let hint_h = s(19);
         draw_text_line(
             hdc,
             "Click mic to speak · Press",
             RECT {
                 left: pad,
                 top: hint_y,
-                right: pad + 152,
-                bottom: hint_y + 19,
+                right: pad + s(154),
+                bottom: hint_y + hint_h,
             },
             c.font_caption,
             COL_INK2,
             DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
         );
-        let kx = draw_keycap(hdc, "Esc", pad + 152, hint_y, 32, c.font_mono);
-        let kx2 = draw_keycap(hdc, "Esc", kx + 4, hint_y, 32, c.font_mono);
+        let kx = draw_keycap(
+            hdc,
+            "Esc",
+            RECT {
+                left: pad + s(154),
+                top: hint_y,
+                right: pad + s(186),
+                bottom: hint_y + hint_h,
+            },
+            s(6),
+            c.font_mono,
+        );
+        let kx2 = draw_keycap(
+            hdc,
+            "Esc",
+            RECT {
+                left: kx + s(4),
+                top: hint_y,
+                right: kx + s(36),
+                bottom: hint_y + hint_h,
+            },
+            s(6),
+            c.font_mono,
+        );
         draw_text_line(
             hdc,
             "to stop",
             RECT {
-                left: kx2 + 6,
+                left: kx2 + s(6),
                 top: hint_y,
                 right: w - pad,
-                bottom: hint_y + 19,
+                bottom: hint_y + hint_h,
             },
             c.font_caption,
             COL_INK2,
@@ -2379,13 +2420,13 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             hdc,
             RECT {
                 left: pad,
-                top: 128,
+                top: s(128),
                 right: w - pad,
-                bottom: 160,
+                bottom: s(160),
             },
-            12,
+            s(12),
             COL_SUNKEN,
-            None,
+            Some(COL_HAIRLINE),
         );
         let mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
         let note = MODES.get(mode_idx).map(|m| m.note).unwrap_or("");
@@ -2394,12 +2435,12 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             note,
             RECT {
                 left: pad,
-                top: 166,
+                top: s(166),
                 right: w - pad,
-                bottom: 188,
+                bottom: s(188),
             },
             c.font_caption,
-            COL_INK2,
+            if mode_idx == 2 { COL_INK } else { COL_INK2 },
             DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL | DT_END_ELLIPSIS_VAL,
         );
 
@@ -2409,18 +2450,18 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 hdc,
                 RECT {
                     left: pad,
-                    top: 200,
+                    top: s(200),
                     right: w - pad,
-                    bottom: 200 + settings_h,
+                    bottom: s(200) + settings_h,
                 },
-                14,
+                s(14),
                 COL_SUNKEN,
                 Some(COL_HAIRLINE),
             );
         }
 
         // 6. Divider + Activity / Now section
-        let act_top = 198 + if settings_open { settings_h + 10 } else { 0 };
+        let act_top = s(198) + if settings_open { settings_h + s(10) } else { 0 };
         draw_hairline(hdc, 0, w, act_top);
 
         let running = c.shared.running.load(Ordering::Relaxed);
@@ -2431,8 +2472,8 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             .ok()
             .and_then(|g| *g)
             .map(|t| {
-                let s = t.elapsed().as_secs();
-                format!("{}:{:02}", s / 60, s % 60)
+                let sec = t.elapsed().as_secs();
+                format!("{}:{:02}", sec / 60, sec % 60)
             })
             .unwrap_or_default();
         let cur_title = c.shared.current_task.lock().map(|g| g.clone()).unwrap_or_default();
@@ -2441,16 +2482,16 @@ fn paint_window(hwnd: HWND, c: &Controls) {
         } else if !cur_title.is_empty() {
             format!("RECENT · {cur_title}")
         } else {
-            "RECENT".into()
+            "ACTIVITY".into()
         };
         draw_text_line(
             hdc,
             &sec_label,
             RECT {
                 left: pad,
-                top: act_top + 10,
-                right: w - pad - 170,
-                bottom: act_top + 30,
+                top: act_top + s(10),
+                right: w - pad - s(170),
+                bottom: act_top + s(30),
             },
             c.font_caption,
             if running { COL_INK } else { COL_INK3 },
@@ -2461,10 +2502,10 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 hdc,
                 &elapsed_str,
                 RECT {
-                    left: w - pad - 168,
-                    top: act_top + 10,
-                    right: w - pad - 126,
-                    bottom: act_top + 30,
+                    left: w - pad - s(168),
+                    top: act_top + s(10),
+                    right: w - pad - s(126),
+                    bottom: act_top + s(30),
                 },
                 c.font_mono,
                 COL_INK2,
@@ -2473,9 +2514,9 @@ fn paint_window(hwnd: HWND, c: &Controls) {
         }
 
         let ans_text = c.shared.answer.lock().ok().and_then(|g| g.clone());
-        let ans_h = if ans_text.is_some() { 64 } else { 0 };
+        let ans_h = if ans_text.is_some() { s(64) } else { 0 };
         if let Some(ans) = ans_text {
-            let ans_top = act_top + 38;
+            let ans_top = act_top + s(38);
             fill_round_rect(
                 hdc,
                 RECT {
@@ -2484,7 +2525,7 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                     right: w - pad,
                     bottom: ans_top + ans_h,
                 },
-                14,
+                s(14),
                 COL_CANOPY_SOFT,
                 Some(COL_CANOPY),
             );
@@ -2492,10 +2533,10 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 hdc,
                 "ANSWER",
                 RECT {
-                    left: pad + 12,
-                    top: ans_top + 7,
-                    right: w - pad - 106,
-                    bottom: ans_top + 23,
+                    left: pad + s(12),
+                    top: ans_top + s(7),
+                    right: w - pad - s(106),
+                    bottom: ans_top + s(23),
                 },
                 c.font_caption,
                 COL_CANOPY_DEEP,
@@ -2505,10 +2546,10 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 hdc,
                 &ans,
                 RECT {
-                    left: pad + 12,
-                    top: ans_top + 24,
-                    right: w - pad - 12,
-                    bottom: ans_top + ans_h - 6,
+                    left: pad + s(12),
+                    top: ans_top + s(24),
+                    right: w - pad - s(12),
+                    bottom: ans_top + ans_h - s(6),
                 },
                 c.font_body,
                 COL_INK,
@@ -2516,9 +2557,9 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             );
         }
 
-        let card_top = act_top + 38 + if ans_h > 0 { ans_h + 8 } else { 0 };
-        let footer_h = 38;
-        let card_bottom = (h - footer_h - 10).max(card_top + 90);
+        let card_top = act_top + s(38) + if ans_h > 0 { ans_h + s(8) } else { 0 };
+        let footer_h = s(40);
+        let card_bottom = (h - footer_h - s(10)).max(card_top + s(80));
         fill_round_rect(
             hdc,
             RECT {
@@ -2527,9 +2568,9 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 right: w - pad,
                 bottom: card_bottom,
             },
-            14,
+            s(14),
             COL_SUNKEN,
-            None,
+            Some(COL_HAIRLINE),
         );
 
         // 7. Footer hairline + active model/scope summary (left of quick actions)
@@ -2549,9 +2590,9 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             &foot_summary,
             RECT {
                 left: pad,
-                top: foot_top + 6,
-                right: (w - pad - 256).max(pad + 60),
-                bottom: h - 6,
+                top: foot_top + s(6),
+                right: (w - pad - s(262)).max(pad + s(60)),
+                bottom: h - s(6),
             },
             c.font_caption,
             COL_INK3,
