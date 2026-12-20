@@ -238,6 +238,160 @@ pub fn run_with_options(
     )
 }
 
+/// Full-duplex live voice session configuration.
+pub struct LiveConfig {
+    pub provider: Option<String>,
+    pub speak: bool,
+    /// Bounded stream of PCM16 24 kHz mono audio chunks from the microphone.
+    pub audio_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+/// Run a full-duplex Live voice session: streams microphone PCM16 (24 kHz mono)
+/// directly to the brain (`live.start` + `MediaKind::AudioIn`), plays back
+/// `MediaKind::VoiceOut`, sends deduplicated low-RAM screen frames via
+/// `capture_if_changed`, and stops cleanly on `cancel`, `Esc Esc`, or channel close.
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_session(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    mut hooks: RunHooks,
+    drive_consent: bool,
+    confirm_ask: Option<ConfirmAsk>,
+    desktop: DesktopHandlers,
+    live: LiveConfig,
+    cancel: Option<&AtomicBool>,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
+    if a.mode == Mode::Drive && !drive_consent {
+        return Err("drive mode refused: consent required".into());
+    }
+    let mut cfg = ClientConfig::new(client_name);
+    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
+    let verified = cfg.owner_token.is_some();
+    cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && drive_consent;
+    if let Some(name) = &a.private {
+        let display = if cfg.platform.as_deref() == Some("windows") {
+            match backends.capture.displays().as_slice() {
+                [] => return Err("no display".into()),
+                [only] => only.id,
+                displays => private_display(hooks.target, displays, &backends.capture.windows())
+                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
+            }
+        } else {
+            1
+        };
+        cfg.scope = CaptureScope::Private {
+            display,
+            binding: hooks.target,
+            name: name.clone(),
+        };
+    }
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let mut c = Client::new(cfg, t, backends);
+    c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = confirm_ask {
+        c.set_confirm_handler(ask);
+    }
+    if let Some(play) = desktop.voice_out {
+        c.set_voice_handler(play);
+    }
+    if let Some(draw) = desktop.draw_cue {
+        c.set_draw_handler(draw);
+    }
+    if let Some(open) = desktop.open_fn {
+        c.set_open_handler(open);
+    }
+    if let Some(fg) = desktop.fg_target_fn {
+        c.set_foreground_target_handler(fg);
+    }
+    let created = c.start(Duration::from_secs(5))?;
+    output(format!("session {} with {}", created.session, created.brain));
+    if verified {
+        output("brain verified: it is the brain this launch started".into());
+    } else {
+        output(format!("{NOT_VERIFIED} at {}", a.brain));
+    }
+    output(disclosure::line(&created, &disclosure::env_base_url));
+    if let Some(gate) = &mut hooks.consent {
+        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        recipients.extend(disclosure::brain_recipient(&a.brain));
+        gate.check(&recipients, &mut output)?;
+    }
+    let _ = c.capture_once()?;
+    c.start_live(live.provider.as_deref(), live.speak)?;
+    output("live: started".into());
+
+    let mut said_idx = 0usize;
+    let mut log_idx = 0usize;
+    let mut last_frame = Instant::now();
+    let frame_interval = Duration::from_secs(1);
+
+    let outcome = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            break Ok(());
+        }
+        // Drain a bounded batch of live mic chunks so playback/commands stay responsive.
+        let mut disconnected = false;
+        for _ in 0..8 {
+            match live.audio_rx.try_recv() {
+                Ok(pcm) => {
+                    if let Err(e) = c.send_audio_in(&pcm) {
+                        disconnected = true;
+                        output(format!("live audio send ended: {e}"));
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            break Ok(());
+        }
+        match c.pump(Duration::from_millis(40)) {
+            Ok(Some(BrainEvent::Other(ref kind)))
+                if matches!(kind.as_str(), "live.state" | "live.transcript" | "live.activity") =>
+            {
+                output(format!("live: {kind}"));
+            }
+            Ok(Some(BrainEvent::Error(ref e))) => {
+                output(format!("log: brain error {}: {}", e.code, e.message));
+            }
+            Ok(_) => {}
+            Err(e) => break Err(e),
+        }
+        while said_idx < c.said.len() {
+            output(format!("say: {}", c.said[said_idx]));
+            said_idx += 1;
+        }
+        while log_idx < c.log.len() {
+            output(format!("log: {}", c.log[log_idx]));
+            log_idx += 1;
+        }
+        if last_frame.elapsed() >= frame_interval {
+            last_frame = Instant::now();
+            let _ = c.capture_if_changed();
+        }
+    };
+
+    let _ = c.stop_live();
+    let released = c.release_input();
+    if !released.is_empty() {
+        output(format!("released: {}", released.join(", ")));
+    }
+    output("live: stopped".into());
+    outcome
+}
+
 /// Optional desktop capabilities passed to [`run_with_desktop`].
 #[derive(Default)]
 pub struct DesktopHandlers {

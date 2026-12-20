@@ -206,6 +206,8 @@ pub struct Client<T: Transport> {
     last_frame_sig: Option<(u64, usize, [u32; 2])>,
     /// Forces the next capture to upload even if bytes match (set initially and after actions).
     dirty_after_action: bool,
+    /// Sequence counter for outgoing binary `AudioIn` (24 kHz PCM16 mono) frames.
+    audio_seq: u32,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -245,6 +247,7 @@ impl<T: Transport> Client<T> {
             fg_target: None,
             last_frame_sig: None,
             dirty_after_action: true,
+            audio_seq: 0,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -377,6 +380,34 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Start a full-duplex Live voice session on the brain (`live.start`).
+    pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let mut data = json!({ "speak": speak });
+        if let Some(p) = provider.filter(|s| !s.trim().is_empty()) {
+            data["provider"] = json!(p.trim());
+        }
+        self.send(ev::LIVE_START, &data)
+    }
+
+    /// End the active full-duplex Live voice session (`live.stop`).
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Stream one chunk of PCM16 24 kHz mono microphone audio (`MediaKind::AudioIn`).
+    pub fn send_audio_in(&mut self, pcm_24k_le: &[u8]) -> Result<(), String> {
+        if pcm_24k_le.is_empty() || pcm_24k_le.len() % 2 != 0 {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t.send_binary(media::encode(
+            MediaKind::AudioIn,
+            self.now(),
+            self.audio_seq,
+            pcm_24k_le,
+        ))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -568,10 +599,10 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                // Target app in Private mode; active foreground app in full-screen mode.
+                let (elements, frame) = match (self.binding().or(self.fg_target), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        let tree = self.b.ax.tree(target, m.region, m.frame).unwrap_or_default();
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
                     }
                     _ => (Vec::new(), None),
@@ -1137,6 +1168,32 @@ mod tests {
         );
         assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
         assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
+    }
+
+    #[test]
+    fn start_live_and_send_audio_in_match_protocol() {
+        use crate::fakes;
+        use crate::media::{self, MediaKind};
+        use crate::transport::{Incoming, mem_pair};
+
+        let (t, mut peer) = mem_pair();
+        let cfg = ClientConfig::new("test");
+        let mut c = Client::new(cfg, t, fakes::backends(None).0);
+        c.start_live(Some("gemini:live"), true).unwrap();
+        let Some(Incoming::Text(msg)) = peer.recv(Duration::from_millis(50)).unwrap() else {
+            panic!("expected live.start envelope");
+        };
+        assert!(msg.contains(ev::LIVE_START));
+        assert!(msg.contains("gemini:live"));
+
+        c.send_audio_in(&[1, 2, 3, 4]).unwrap();
+        let Some(Incoming::Binary(bin)) = peer.recv(Duration::from_millis(50)).unwrap() else {
+            panic!("expected AudioIn binary frame");
+        };
+        let (kind, _, seq, payload) = media::decode(&bin).unwrap();
+        assert_eq!(kind, MediaKind::AudioIn);
+        assert_eq!(seq, 1);
+        assert_eq!(payload, &[1, 2, 3, 4]);
     }
 
     #[test]

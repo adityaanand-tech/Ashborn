@@ -14,7 +14,7 @@ use std::time::Instant;
 use ashborn_client_core::consent::Gate;
 use ashborn_client_core::fakes;
 use ashborn_client_core::protocol::{DEFAULT_BRAIN_URL, Mode};
-use ashborn_client_core::runner::{self, Args, DesktopHandlers, FAKE_TARGET, RunHooks};
+use ashborn_client_core::runner::{self, Args, DesktopHandlers, FAKE_TARGET, LiveConfig, RunHooks};
 use ashborn_client_core::session::{ConfirmAsk, DrawCue, ForegroundTargetFn, OpenFn, OverlayCue, VoiceOut};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
@@ -323,13 +323,14 @@ enum UiUpdate {
     },
 }
 
-#[derive(Clone)]
 struct RunRequest {
     task: String,
     mode: Mode,
     app: String,
     provider_idx: usize,
     api_key: String,
+    live_audio_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    live_provider: Option<String>,
 }
 
 struct Shared {
@@ -339,6 +340,7 @@ struct Shared {
     player: Mutex<Option<win::voice::Player>>,
     running: AtomicBool,
     listening: AtomicBool,
+    live_active: AtomicBool,
     cancel: AtomicBool,
     drive_consented: AtomicBool,
     settings_open: AtomicBool,
@@ -1209,32 +1211,66 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         Some(ashborn_client_core::privacy::TargetBinding { pid, start_time })
     });
 
-    post(hwnd_raw, &shared, UiUpdate::Status(StatusTone::Busy, "Working".into()));
-    let log_shared = Arc::clone(&shared);
-    let res = runner::run_with_desktop(
-        CLIENT_NAME,
-        &args,
-        backends,
-        hooks,
-        drive_consent,
-        Some(confirm_ask),
-        DesktopHandlers {
-            voice_out: Some(voice_out),
-            draw_cue: Some(draw_cue),
-            open_fn: Some(open_fn),
-            fg_target_fn: Some(fg_target_fn),
-        },
-        Some(&shared.cancel),
-        |line| {
-            if let Some(say) = line.strip_prefix("say: ") {
-                let text = say.trim();
-                if !text.is_empty() {
-                    post(hwnd_raw, &log_shared, UiUpdate::Answer(text.to_string()));
-                }
-            }
-            post(hwnd_raw, &log_shared, UiUpdate::Log(line));
-        },
+    let is_live = req.live_audio_rx.is_some();
+    post(
+        hwnd_raw,
+        &shared,
+        UiUpdate::Status(StatusTone::Busy, if is_live { "Live" } else { "Working" }.into()),
     );
+    let log_shared = Arc::clone(&shared);
+    let handlers = DesktopHandlers {
+        voice_out: Some(voice_out),
+        draw_cue: Some(draw_cue),
+        open_fn: Some(open_fn),
+        fg_target_fn: Some(fg_target_fn),
+    };
+    let on_line = |line: String| {
+        if let Some(say) = line.strip_prefix("say: ") {
+            let text = say.trim();
+            if !text.is_empty() {
+                post(hwnd_raw, &log_shared, UiUpdate::Answer(text.to_string()));
+            }
+        }
+        post(hwnd_raw, &log_shared, UiUpdate::Log(line));
+    };
+    let res = if let Some(audio_rx) = req.live_audio_rx {
+        let live_cfg = LiveConfig {
+            provider: req.live_provider,
+            speak: !shared.muted.load(Ordering::Relaxed),
+            audio_rx,
+        };
+        runner::run_live_session(
+            CLIENT_NAME,
+            &args,
+            backends,
+            hooks,
+            drive_consent,
+            Some(confirm_ask),
+            handlers,
+            live_cfg,
+            Some(&shared.cancel),
+            on_line,
+        )
+    } else {
+        runner::run_with_desktop(
+            CLIENT_NAME,
+            &args,
+            backends,
+            hooks,
+            drive_consent,
+            Some(confirm_ask),
+            handlers,
+            Some(&shared.cancel),
+            on_line,
+        )
+    };
+    if is_live {
+        shared.live_active.store(false, Ordering::Relaxed);
+        shared.listening.store(false, Ordering::Relaxed);
+        if let Ok(mut rec) = shared.recorder.lock() {
+            let _ = rec.take();
+        }
+    }
     if let Ok(mut pg) = shared.player.lock() {
         if let Some(mut p) = pg.take() {
             if shared.cancel.load(Ordering::Relaxed) {
@@ -1316,6 +1352,8 @@ fn on_run(c: &Controls) {
         app,
         provider_idx: prov_idx,
         api_key,
+        live_audio_rx: None,
+        live_provider: None,
     };
     std::thread::spawn(move || run_task_worker(hwnd_raw, shared, req));
 }
@@ -1360,6 +1398,27 @@ fn on_mic(c: &Controls) {
                 .and_then(|s| s.key_for(k).map(str::to_string))
         })
     };
+
+    if c.shared.live_active.swap(false, Ordering::Relaxed) {
+        c.shared.listening.store(false, Ordering::Relaxed);
+        c.shared.cancel.store(true, Ordering::Relaxed);
+        win::overlay::clear();
+        if let Ok(pg) = c.shared.player.lock()
+            && let Some(p) = pg.as_ref()
+        {
+            p.flush();
+        }
+        if let Ok(mut rec) = c.shared.recorder.lock() {
+            let _ = rec.take();
+        }
+        win::settings::zeroize_string(&mut api_key);
+        unsafe {
+            let _ = KillTimer(Some(c.hwnd), TIMER_MIC);
+            let _ = InvalidateRect(Some(c.mic_btn), None, false);
+            let _ = InvalidateRect(Some(c.hwnd), None, false);
+        }
+        return;
+    }
 
     if c.shared.listening.load(Ordering::Relaxed) {
         c.shared.listening.store(false, Ordering::Relaxed);
@@ -1428,6 +1487,78 @@ fn on_mic(c: &Controls) {
             }
         });
         return;
+    }
+
+    // Full-duplex Live Voice mode (direct 24 kHz PCM16 WebSocket streaming to src/ashborn/live/,
+    // zero .wav file, zero STT subprocess). Set ASHBORN_LIVE=0 to force push-to-talk.
+    let live_enabled = std::env::var("ASHBORN_LIVE").as_deref() != Ok("0");
+    if live_enabled
+        && !c.shared.running.load(Ordering::Relaxed)
+        && win::voice::has_live_provider(provider_spec, &api_key, &saved_lookup)
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+        let agent_speaking = c
+            .shared
+            .player
+            .lock()
+            .ok()
+            .and_then(|pg| pg.as_ref().map(|p| p.playing_flag()));
+        let barge_shared = Arc::clone(&c.shared);
+        let on_barge_in: win::voice::BargeInFn = Box::new(move || {
+            win::overlay::clear();
+            if let Ok(pg) = barge_shared.player.lock()
+                && let Some(p) = pg.as_ref()
+            {
+                p.flush();
+            }
+        });
+        match win::voice::Recorder::start_streaming(tx, agent_speaking, Some(on_barge_in)) {
+            Ok(rec) => {
+                let mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
+                let mode = MODES.get(mode_idx).map(|m| m.mode).unwrap_or(Mode::Drive);
+                let app = get_text(c.app_edit).trim().to_string();
+                let live_provider = (provider_spec == "fake:demo").then(|| "fake:demo".to_string());
+                if let Ok(mut g) = c.shared.recorder.lock() {
+                    *g = Some(rec);
+                }
+                c.shared.listening.store(true, Ordering::Relaxed);
+                c.shared.live_active.store(true, Ordering::Relaxed);
+                c.shared.running.store(true, Ordering::Relaxed);
+                c.shared.cancel.store(false, Ordering::Relaxed);
+                if let Ok(mut ts) = c.shared.task_started.lock() {
+                    *ts = Some(Instant::now());
+                }
+                if let Ok(mut ct) = c.shared.current_task.lock() {
+                    *ct = "Live voice session".into();
+                }
+                if let Ok(mut st) = c.shared.status.lock() {
+                    *st = (StatusTone::Busy, "Live".into());
+                }
+                let req = RunRequest {
+                    task: "Live voice session".into(),
+                    mode,
+                    app,
+                    provider_idx: prov_idx,
+                    api_key,
+                    live_audio_rx: Some(rx),
+                    live_provider,
+                };
+                let hwnd_raw = c.hwnd.0 as isize;
+                let shared = Arc::clone(&c.shared);
+                unsafe {
+                    let _ = SetTimer(Some(c.hwnd), TIMER_MIC, 60, None);
+                    let _ = InvalidateRect(Some(c.mic_btn), None, false);
+                    let _ = InvalidateRect(Some(c.hwnd), None, false);
+                }
+                std::thread::spawn(move || run_task_worker(hwnd_raw, shared, req));
+                return;
+            }
+            Err(e) => {
+                win::settings::zeroize_string(&mut api_key);
+                msg_box_info(c.hwnd, "Microphone Error", &e, true);
+                return;
+            }
+        }
     }
 
     if c.shared.running.load(Ordering::Relaxed) {
@@ -2504,7 +2635,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     ID_RUN => on_run(c),
                     ID_STOP => {
                         c.shared.cancel.store(true, Ordering::Relaxed);
+                        c.shared.live_active.store(false, Ordering::Relaxed);
+                        c.shared.listening.store(false, Ordering::Relaxed);
                         win::overlay::clear();
+                        if let Ok(mut rec) = c.shared.recorder.lock() {
+                            let _ = rec.take();
+                        }
                         if let Ok(mut pg) = c.shared.player.lock()
                             && let Some(mut p) = pg.take()
                         {
@@ -3340,6 +3476,7 @@ fn run_inner() -> Result<(), String> {
         player: Mutex::new(None),
         running: AtomicBool::new(false),
         listening: AtomicBool::new(false),
+        live_active: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
         drive_consented: AtomicBool::new(drive_consented),
         settings_open: AtomicBool::new(open_settings_by_default),

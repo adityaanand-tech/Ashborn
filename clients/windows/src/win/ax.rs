@@ -227,7 +227,19 @@ impl Accessibility for WinAx {
             self.last.push(e);
         }
         let start = probe::memo_start_time();
-        Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+        let mut nodes: Vec<AxNode> = self.last.iter().map(|e| uia::to_ax(e, &start)).collect();
+        // Low-RAM Windows.Media.Ocr fallback for apps with sparse UIA trees
+        // (Electron, Canvas, PDFs, custom UIs). Never reads another app's pixels.
+        if !self.background && super::ocr::should_run_ocr_fallback(nodes.len()) {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let (fg_pid, _) = probe::owner_of(fg);
+            if fg_pid == target.pid
+                && let Ok(ocr_nodes) = super::ocr::ocr_region(region, frame, Some(target))
+            {
+                nodes.extend(ocr_nodes);
+            }
+        }
+        Ok(nodes)
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

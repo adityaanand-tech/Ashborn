@@ -91,6 +91,49 @@ pub struct Recorder {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Linear 2:3 resampler converting 16 kHz mono PCM16 LE to 24 kHz mono PCM16 LE
+/// for the brain's full-duplex Live `MediaKind::AudioIn` stream (0 external deps).
+pub fn upsample_16k_to_24k(pcm_16k_le: &[u8]) -> Vec<u8> {
+    let n = pcm_16k_le.len() / 2;
+    if n == 0 {
+        return Vec::new();
+    }
+    let out_samples = (n * 3) / 2;
+    let mut out = Vec::with_capacity(out_samples * 2);
+    let sample_at = |idx: usize| -> f32 {
+        let clamped = idx.min(n - 1);
+        let o = clamped * 2;
+        i16::from_le_bytes([pcm_16k_le[o], pcm_16k_le[o + 1]]) as f32
+    };
+    for k in 0..out_samples {
+        let src_pos = (k as f32) * (2.0 / 3.0);
+        let i0 = src_pos.floor() as usize;
+        let frac = src_pos - (i0 as f32);
+        let s = sample_at(i0) * (1.0 - frac) + sample_at(i0 + 1) * frac;
+        let q = s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Returns true when the active provider/key supports full-duplex Live voice.
+pub fn has_live_provider(provider_spec: &str, api_key: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    let has_key = !api_key.trim().is_empty();
+    if provider_spec == "fake:demo" {
+        return true;
+    }
+    if provider_spec.starts_with("gemini:") && (has_key || env_lookup("GEMINI_API_KEY").is_some()) {
+        return true;
+    }
+    if provider_spec.starts_with("openai:") && (has_key || env_lookup("OPENAI_API_KEY").is_some()) {
+        return true;
+    }
+    if provider_spec.starts_with("qwen:") && (has_key || env_lookup("DASHSCOPE_API_KEY").is_some()) {
+        return true;
+    }
+    false
+}
+
 /// Callback invoked once when sustained user speech interrupts active TTS playback.
 pub type BargeInFn = Box<dyn Fn() + Send>;
 
@@ -101,6 +144,7 @@ struct RecordOpts {
     auto_stop: bool,
     agent_speaking: Option<Arc<AtomicBool>>,
     on_barge_in: Option<BargeInFn>,
+    stream_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     pcm: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -115,12 +159,31 @@ impl Recorder {
         Self::start_with_barge_in(auto_stop, None, None)
     }
 
+    /// Start streaming 24 kHz mono PCM16 chunks over a bounded `SyncSender`
+    /// (`try_send` drops chunks if congested so RAM stays strictly bounded).
+    pub fn start_streaming(
+        stream_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+        agent_speaking: Option<Arc<AtomicBool>>,
+        on_barge_in: Option<BargeInFn>,
+    ) -> Result<Self, String> {
+        Self::start_internal(false, agent_speaking, on_barge_in, Some(stream_tx))
+    }
+
     /// Start recording with optional VAD auto-endpointing and live barge-in
     /// callback fired when user speech interrupts `agent_speaking`.
     pub fn start_with_barge_in(
         auto_stop: bool,
         agent_speaking: Option<Arc<AtomicBool>>,
         on_barge_in: Option<BargeInFn>,
+    ) -> Result<Self, String> {
+        Self::start_internal(auto_stop, agent_speaking, on_barge_in, None)
+    }
+
+    fn start_internal(
+        auto_stop: bool,
+        agent_speaking: Option<Arc<AtomicBool>>,
+        on_barge_in: Option<BargeInFn>,
+        stream_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let auto_ended = Arc::new(AtomicBool::new(false));
@@ -135,6 +198,7 @@ impl Recorder {
             auto_stop,
             agent_speaking,
             on_barge_in,
+            stream_tx,
             pcm: Arc::clone(&pcm),
         };
         let handle = std::thread::Builder::new()
@@ -256,6 +320,7 @@ fn record_loop(opts: RecordOpts, ready: std::sync::mpsc::Sender<Result<(), Strin
         auto_stop,
         agent_speaking,
         on_barge_in,
+        stream_tx,
         pcm,
     } = opts;
     let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
@@ -337,7 +402,18 @@ fn record_loop(opts: RecordOpts, ready: std::sync::mpsc::Sender<Result<(), Strin
             let scaled = (rms * 5.0).clamp(0.0, 1.0);
             level_bits.store(scaled.to_bits(), Ordering::Relaxed);
             let mut hit_cap = false;
-            if let Ok(mut out) = pcm.lock() {
+            if let Some(tx) = &stream_tx {
+                // Live streaming mode: upsample directly to 24 kHz and push via bounded
+                // try_send (zero unbounded PCM buffer growth on low-RAM machines).
+                let chunk_24k = upsample_16k_to_24k(chunk);
+                if matches!(
+                    tx.try_send(chunk_24k),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                ) {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            } else if let Ok(mut out) = pcm.lock() {
                 let remain = MAX_RECORD_BYTES.saturating_sub(out.len());
                 if remain > 0 {
                     let take = n.min(remain) & !1;
@@ -955,6 +1031,25 @@ mod tests {
             }
         }
         assert!(fired);
+    }
+
+    #[test]
+    fn upsample_16k_to_24k_and_live_provider_detection() {
+        let mut pcm16 = Vec::with_capacity(320);
+        for _ in 0..160 {
+            pcm16.extend_from_slice(&1000i16.to_le_bytes());
+        }
+        let pcm24 = upsample_16k_to_24k(&pcm16);
+        assert_eq!(pcm24.len(), 480); // 160 * 3/2 * 2 bytes
+        assert_eq!(i16::from_le_bytes([pcm24[0], pcm24[1]]), 1000);
+        assert!(upsample_16k_to_24k(&[]).is_empty());
+
+        let none = |_: &str| None;
+        assert!(has_live_provider("gemini:gemini-3.5-flash-lite", "gm-key", &none));
+        assert!(has_live_provider("openai:gpt-6-luna", "sk-key", &none));
+        assert!(has_live_provider("fake:demo", "", &none));
+        assert!(!has_live_provider("gemini:gemini-3.5-flash-lite", "", &none));
+        assert!(!has_live_provider("groq:x", "gsk", &none));
     }
 
     #[test]
