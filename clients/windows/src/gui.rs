@@ -1597,6 +1597,7 @@ fn on_mic(c: &Controls) {
         && !c.shared.running.load(Ordering::Relaxed)
         && win::voice::has_live_provider(provider_spec, &api_key, &saved_lookup)
     {
+        let mode = prompt_drive_if_dry_run(c);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
         let agent_speaking = c
             .shared
@@ -1615,7 +1616,6 @@ fn on_mic(c: &Controls) {
         });
         match win::voice::Recorder::start_streaming(tx, agent_speaking, Some(on_barge_in)) {
             Ok(rec) => {
-                let mode = prompt_drive_if_dry_run(c);
                 let app = get_text(c.app_edit).trim().to_string();
                 let live_provider = (provider_spec == "fake:demo").then(|| "fake:demo".to_string());
                 if let Ok(mut g) = c.shared.recorder.lock() {
