@@ -206,6 +206,7 @@ class ProviderGrounder:
         from ..providers import get_provider
 
         self.spec = spec
+        self._config = config
         self.provider = get_provider(spec, config)
         self.name = spec
         self.calls = 0
@@ -375,11 +376,29 @@ class Resolver:
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
         if self.grounder is not None and frame is not None:
+            pt = None
             try:
                 async with asyncio.timeout(15):
                     pt = await self.grounder.locate(target, frame)
-            except Exception:
-                pt = None
+            except Exception as exc:
+                import sys
+
+                print(f"grounder failed ({self.grounder.name}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            # If native gemini-computer-use fails (e.g. model lacks computerUse tool),
+            # fall back once to plain vision pointing on the same Gemini key/model.
+            if pt is None and self.grounder.spec.startswith("gemini-computer-use:"):
+                fb_spec = "gemini:" + self.grounder.spec.split(":", 1)[1]
+                try:
+                    fb = getattr(self, "_vision_fallback", None)
+                    if fb is None:
+                        fb = ProviderGrounder(fb_spec, getattr(self.grounder, "_config", None))
+                        self._vision_fallback = fb
+                    async with asyncio.timeout(15):
+                        pt = await fb.locate(target, frame)
+                except Exception as exc:
+                    import sys
+
+                    print(f"grounder fallback failed ({fb_spec}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             if pt:
                 self.stats["grounder"] += 1
                 return Found(

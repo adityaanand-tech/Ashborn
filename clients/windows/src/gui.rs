@@ -998,6 +998,55 @@ fn ensure_brain_ready(
     Ok((ensured.url.clone(), ensured.owner_token.clone()))
 }
 
+fn find_external_window(own_pid: u32, cached_raw: isize) -> Option<HWND> {
+    let valid_ext = |h: HWND| -> bool {
+        if h.0.is_null() {
+            return false;
+        }
+        let (pid, _) = win::probe::owner_of(h);
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let cls = win::probe::class_name(h);
+        !crate::winlist::is_shell_window(&cls)
+    };
+    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if valid_ext(fg) {
+        return Some(fg);
+    }
+    if cached_raw != 0 {
+        let ch = HWND(cached_raw as *mut _);
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(ch) }.as_bool() && valid_ext(ch) {
+            return Some(ch);
+        }
+    }
+    for rw in win::probe::raw_windows() {
+        let h = win::probe::hwnd(rw.hwnd);
+        if valid_ext(h) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn restore_external_focus() {
+    let own_pid = std::process::id();
+    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let (fg_pid, _) = win::probe::owner_of(fg);
+    if fg_pid != own_pid {
+        return;
+    }
+    if let Some(ext) = find_external_window(own_pid, 0) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                ext,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(ext);
+        }
+    }
+}
+
 fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     let started = Instant::now();
     win::init().ok();
@@ -1198,11 +1247,12 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
 
     let open_fn: OpenFn = Box::new(win::launcher::open);
     let own_pid = std::process::id();
+    let last_ext = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+    let last_ext_bg = Arc::clone(&last_ext);
     let fg_target_fn: ForegroundTargetFn = Box::new(move || {
-        let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        if h.0.is_null() {
-            return None;
-        }
+        let cached = last_ext_bg.load(Ordering::Relaxed);
+        let h = find_external_window(own_pid, cached)?;
+        last_ext_bg.store(h.0 as isize, Ordering::Relaxed);
         let (pid, _) = win::probe::owner_of(h);
         if pid == 0 || pid == own_pid {
             return None;
@@ -1212,6 +1262,11 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     });
 
     let is_live = req.live_audio_rx.is_some();
+    // Hand keyboard focus back to the user's app behind Ashborn so `type`/`press`
+    // and UIA/OCR grounding target that app instead of Ashborn's own window.
+    if req.mode == Mode::Drive && req.app.trim().is_empty() {
+        restore_external_focus();
+    }
     post(
         hwnd_raw,
         &shared,

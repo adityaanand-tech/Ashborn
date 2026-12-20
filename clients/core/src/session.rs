@@ -305,8 +305,8 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || self.fg_target_fn.is_some() {
+            capabilities.push(CAPABILITIES[1].to_string()); // element tables for bound or foreground target
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();

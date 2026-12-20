@@ -325,6 +325,7 @@ pub fn run_live_session(
 
     let mut said_idx = 0usize;
     let mut log_idx = 0usize;
+    let mut res_idx = 0usize;
     let mut last_frame = Instant::now();
     let frame_interval = Duration::from_secs(1);
 
@@ -376,6 +377,16 @@ pub fn run_live_session(
         while log_idx < c.log.len() {
             output(format!("log: {}", c.log[log_idx]));
             log_idx += 1;
+        }
+        while res_idx < c.results.len() {
+            let r = &c.results[res_idx];
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+            res_idx += 1;
         }
         if last_frame.elapsed() >= frame_interval {
             last_frame = Instant::now();
