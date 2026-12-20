@@ -1176,6 +1176,11 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
                 return;
             }
             shared.drive_consented.store(true, Ordering::Relaxed);
+            if let Ok(mut s) = shared.settings.lock() {
+                s.drive_consented = true;
+                s.mode_idx = 2;
+                let _ = win::settings::save(&s);
+            }
         }
         true
     } else {
@@ -1262,6 +1267,22 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     });
 
     let is_live = req.live_audio_rx.is_some();
+    if req.mode == Mode::DryRun {
+        post(
+            hwnd_raw,
+            &shared,
+            UiUpdate::Log(
+                "mode: Dry-run (simulation only — switch to Drive so Ashborn can move the cursor, click, type, and open)"
+                    .into(),
+            ),
+        );
+    } else if req.mode == Mode::Drive {
+        post(
+            hwnd_raw,
+            &shared,
+            UiUpdate::Log("mode: Drive (real mouse & keyboard active; Esc twice to stop)".into()),
+        );
+    }
     // Hand keyboard focus back to the user's app behind Ashborn so `type`/`press`
     // and UIA/OCR grounding target that app instead of Ashborn's own window.
     if req.mode == Mode::Drive && req.app.trim().is_empty() {
@@ -1351,6 +1372,32 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     );
 }
 
+fn prompt_drive_if_dry_run(c: &Controls) -> Mode {
+    let mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
+    let mode = MODES.get(mode_idx).map(|m| m.mode).unwrap_or(Mode::Drive);
+    if mode != Mode::DryRun {
+        return mode;
+    }
+    let switch = msg_box_yes_no(
+        c.hwnd,
+        "Ashborn is in Dry-run mode",
+        "In Dry-run mode Ashborn cannot move the cursor, click, type, or open apps.\n\nSwitch to Drive mode so Ashborn can control your mouse and keyboard?\n\n(Move your mouse or press Esc twice anytime to stop.)",
+    );
+    if switch {
+        c.shared.mode_idx.store(2, Ordering::Relaxed);
+        c.shared.drive_consented.store(true, Ordering::Relaxed);
+        save_ui_settings(c);
+        unsafe {
+            for b in c.mode_btns {
+                let _ = InvalidateRect(Some(b), None, false);
+            }
+            let _ = InvalidateRect(Some(c.hwnd), None, false);
+        }
+        return Mode::Drive;
+    }
+    Mode::DryRun
+}
+
 fn on_run(c: &Controls) {
     if c.shared.running.load(Ordering::Relaxed) {
         return;
@@ -1363,8 +1410,7 @@ fn on_run(c: &Controls) {
         }
         return;
     }
-    let mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
-    let mode = MODES.get(mode_idx).map(|m| m.mode).unwrap_or(Mode::Drive);
+    let mode = prompt_drive_if_dry_run(c);
     let app = get_text(c.app_edit).trim().to_string();
     if mode == Mode::Background && app.is_empty() {
         if !c.shared.settings_open.swap(true, Ordering::Relaxed) {
@@ -1569,8 +1615,7 @@ fn on_mic(c: &Controls) {
         });
         match win::voice::Recorder::start_streaming(tx, agent_speaking, Some(on_barge_in)) {
             Ok(rec) => {
-                let mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
-                let mode = MODES.get(mode_idx).map(|m| m.mode).unwrap_or(Mode::Drive);
+                let mode = prompt_drive_if_dry_run(c);
                 let app = get_text(c.app_edit).trim().to_string();
                 let live_provider = (provider_spec == "fake:demo").then(|| "fake:demo".to_string());
                 if let Ok(mut g) = c.shared.recorder.lock() {
