@@ -183,10 +183,12 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
 }
 
 /// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
-/// Returns the stride and the buffer.
-pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
+/// Reuses `out` across frames to avoid multi-megabyte allocations on every grab.
+/// Returns the row stride in bytes.
+pub fn to_bgr24_into(src: &Bgra, out: &mut Vec<u8>) -> u32 {
     let stride = (src.width as usize * 3).div_ceil(4) * 4;
-    let mut out = vec![0u8; stride * src.height as usize];
+    let needed = stride * src.height as usize;
+    out.resize(needed, 0);
     for y in 0..src.height as usize {
         for x in 0..src.width as usize {
             let s = (y * src.width as usize + x) * 4;
@@ -194,7 +196,130 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
             out[d..d + 3].copy_from_slice(&src.data[s..s + 3]);
         }
     }
-    (stride as u32, out)
+    stride as u32
+}
+
+/// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
+/// Returns the stride and the buffer.
+pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
+    let mut out = Vec::new();
+    let stride = to_bgr24_into(src, &mut out);
+    (stride, out)
+}
+
+/// Fast 64-bit sampled FNV-1a signature over arbitrary bytes (0 allocations).
+pub fn signature(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let len = bytes.len();
+    hash ^= len as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    if len == 0 {
+        return hash;
+    }
+    let step = (len / 512).max(1);
+    let mut i = 0usize;
+    while i < len {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    hash
+}
+
+/// Compute the bounding rectangle `[x, y, w, h]` (in pixels) of changed tiles
+/// between two equal-sized frames using a sparse 16x16 grid (0 allocations).
+/// Returns `None` when frames match closely.
+pub fn changed_rect(prev: &Bgra, curr: &Bgra) -> Option<[f64; 4]> {
+    if prev.width != curr.width || prev.height != curr.height || curr.width == 0 || curr.height == 0 {
+        return Some([0.0, 0.0, curr.width as f64, curr.height as f64]);
+    }
+    let w = curr.width as usize;
+    let h = curr.height as usize;
+    let step_x = (w / 16).max(1);
+    let step_y = (h / 16).max(1);
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut changed = false;
+
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let o = (y * w + x) * 4;
+            let d = prev.data[o].abs_diff(curr.data[o]) as u16
+                + prev.data[o + 1].abs_diff(curr.data[o + 1]) as u16
+                + prev.data[o + 2].abs_diff(curr.data[o + 2]) as u16;
+            if d > 18 {
+                changed = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max((x + step_x).min(w));
+                max_y = max_y.max((y + step_y).min(h));
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    changed.then(|| {
+        [
+            min_x as f64,
+            min_y as f64,
+            (max_x - min_x).max(1) as f64,
+            (max_y - min_y).max(1) as f64,
+        ]
+    })
+}
+
+/// Choose an adaptive maximum frame edge based on available system RAM (MB).
+/// Keeps memory footprint small on low-RAM laptops while preserving full detail
+/// when memory is plentiful.
+pub fn adaptive_max_edge(avail_mb: Option<u64>) -> u32 {
+    match avail_mb {
+        Some(mb) if mb < 1024 => 1024,
+        Some(mb) if mb < 2048 => 1280,
+        _ => MAX_EDGE,
+    }
+}
+
+/// Query currently available physical RAM in megabytes via `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+pub fn available_ram_mb() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    (ok != 0).then_some(st.ull_avail_phys / (1024 * 1024))
+}
+
+#[cfg(not(windows))]
+pub fn available_ram_mb() -> Option<u64> {
+    None
 }
 
 /// Fast normalized RGB difference (`0.0..=1.0`) between two frames over a
@@ -276,6 +401,42 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_max_edge_scales_down_under_low_ram() {
+        assert_eq!(adaptive_max_edge(Some(512)), 1024);
+        assert_eq!(adaptive_max_edge(Some(1536)), 1280);
+        assert_eq!(adaptive_max_edge(Some(4096)), MAX_EDGE);
+        assert_eq!(adaptive_max_edge(None), MAX_EDGE);
+    }
+
+    #[test]
+    fn signature_and_changed_rect_track_pixel_updates() {
+        let a = Bgra::black(32, 32);
+        assert_eq!(changed_rect(&a, &a), None);
+        assert_eq!(signature(&a.data), signature(&a.data));
+        let mut b = a.clone();
+        // Change one pixel near (16, 16) that aligns with the 16x16 grid step (2x2).
+        let o = (16 * 32 + 16) * 4;
+        b.data[o] = 200;
+        assert_ne!(signature(&a.data), signature(&b.data));
+        let rect = changed_rect(&a, &b).unwrap();
+        assert!(rect[2] >= 1.0 && rect[3] >= 1.0);
+        assert!(rect[0] <= 16.0 && rect[1] <= 16.0);
+    }
+
+    #[test]
+    fn to_bgr24_into_reuses_buffer_and_matches_to_bgr24() {
+        let mut img = Bgra::black(5, 3);
+        img.data[0] = 10;
+        img.data[1] = 20;
+        img.data[2] = 30;
+        let (s1, v1) = to_bgr24(&img);
+        let mut scratch = Vec::with_capacity(128);
+        let s2 = to_bgr24_into(&img, &mut scratch);
+        assert_eq!(s1, s2);
+        assert_eq!(v1, scratch);
+    }
 
     #[test]
     fn diff_ratio_reports_zero_for_identical_and_nonzero_for_changed() {

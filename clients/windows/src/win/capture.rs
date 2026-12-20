@@ -8,6 +8,7 @@
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,9 @@ struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    /// Reused staging texture `(width, height, dxgi_format, texture)` to avoid
+    /// allocating/freeing GPU staging memory on every capture frame.
+    staging: RefCell<Option<(u32, u32, u32, ID3D11Texture2D)>>,
 }
 
 impl D3d {
@@ -84,28 +88,43 @@ impl D3d {
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
-        Ok(D3d { device, context, winrt })
+        Ok(D3d {
+            device,
+            context,
+            winrt,
+            staging: RefCell::new(None),
+        })
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid out pointer; the staging texture is created, copied,
-        // mapped and unmapped on this thread, and read only while mapped.
+        // SAFETY: valid out pointer; the staging texture is reused on this
+        // thread, copied, mapped and unmapped on this thread, and read only
+        // while mapped.
         unsafe {
             texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
-            self.context.CopyResource(&staging, texture);
+            let fmt = desc.Format.0 as u32;
+            let mut cache = self.staging.borrow_mut();
+            let reuse = cache
+                .as_ref()
+                .is_some_and(|(w, h, f, _)| *w == desc.Width && *h == desc.Height && *f == fmt);
+            if !reuse {
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                let mut created: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut created))
+                    .map_err(err("staging texture"))?;
+                let created = created.ok_or("capture: no staging texture")?;
+                *cache = Some((desc.Width, desc.Height, fmt, created));
+            }
+            let staging = &cache.as_ref().unwrap().3;
+            self.context.CopyResource(staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(err("map"))?;
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
@@ -120,7 +139,7 @@ impl D3d {
                 let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
                 Bgra::from_rows(w, h, pitch, bytes)
             };
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
             img
         }
     }
@@ -346,7 +365,8 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+        let max_edge = frame::adaptive_max_edge(frame::available_ram_mb());
+        let img = frame::fit(img, max_edge);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,

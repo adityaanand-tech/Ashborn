@@ -1431,9 +1431,18 @@ fn on_mic(c: &Controls) {
     }
 
     if c.shared.running.load(Ordering::Relaxed) {
-        win::settings::zeroize_string(&mut api_key);
-        msg_box_info(c.hwnd, "Ashborn", "Stop the current task before speaking.", false);
-        return;
+        // Skydive-style barge-in: immediately silence TTS, clear stale overlays,
+        // cancel queued actions, and open the mic for the user's new instruction.
+        c.shared.cancel.store(true, Ordering::Relaxed);
+        win::overlay::clear();
+        if let Ok(pg) = c.shared.player.lock()
+            && let Some(p) = pg.as_ref()
+        {
+            p.flush();
+        }
+        if let Ok(mut st) = c.shared.status.lock() {
+            *st = (StatusTone::Busy, "Interrupted".into());
+        }
     }
     let has_stt = win::voice::pick_stt_spec(provider_spec, &api_key, &saved_lookup).is_some();
     win::settings::zeroize_string(&mut api_key);
@@ -1449,7 +1458,27 @@ fn on_mic(c: &Controls) {
         );
         return;
     }
-    match win::voice::Recorder::start_with_vad(c.shared.auto_stop_mic.load(Ordering::Relaxed)) {
+    let agent_speaking = c
+        .shared
+        .player
+        .lock()
+        .ok()
+        .and_then(|pg| pg.as_ref().map(|p| p.playing_flag()));
+    let barge_shared = Arc::clone(&c.shared);
+    let on_barge_in: win::voice::BargeInFn = Box::new(move || {
+        barge_shared.cancel.store(true, Ordering::Relaxed);
+        win::overlay::clear();
+        if let Ok(pg) = barge_shared.player.lock()
+            && let Some(p) = pg.as_ref()
+        {
+            p.flush();
+        }
+    });
+    match win::voice::Recorder::start_with_barge_in(
+        c.shared.auto_stop_mic.load(Ordering::Relaxed),
+        agent_speaking,
+        Some(on_barge_in),
+    ) {
         Ok(rec) => {
             if let Ok(mut g) = c.shared.recorder.lock() {
                 *g = Some(rec);
@@ -2479,6 +2508,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if let Ok(mut pg) = c.shared.player.lock()
                             && let Some(mut p) = pg.take()
                         {
+                            p.flush();
                             p.stop();
                         }
                         if let Ok(mut st) = c.shared.status.lock() {

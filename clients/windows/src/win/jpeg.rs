@@ -1,6 +1,7 @@
 //! JPEG encoding with the Windows Imaging Component: part of Windows, so no
 //! third-party encoder ships in the client.
 
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::HGLOBAL;
@@ -13,13 +14,15 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFL
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
 use windows::core::{GUID, PWSTR, w};
 
-use crate::frame::{Bgra, to_bgr24};
+use crate::frame::{Bgra, adaptive_max_edge, available_ram_mb, to_bgr24_into};
 
 /// Same quality as the macOS client's frames.
 pub const QUALITY: f32 = 0.7;
+const LOW_RAM_SCRATCH_CAP: usize = 4 * 1024 * 1024;
 
 pub struct Jpeg {
     factory: IWICImagingFactory,
+    scratch: RefCell<Vec<u8>>,
 }
 
 fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -31,11 +34,15 @@ impl Jpeg {
         // SAFETY: COM is initialized on this thread by win::init.
         let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
             .map_err(err("factory"))?;
-        Ok(Jpeg { factory })
+        Ok(Jpeg {
+            factory,
+            scratch: RefCell::new(Vec::new()),
+        })
     }
 
     pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
-        let (stride, rows) = to_bgr24(img);
+        let mut rows = self.scratch.borrow_mut();
+        let stride = to_bgr24_into(img, &mut rows);
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
         unsafe {
@@ -92,6 +99,15 @@ impl Jpeg {
             out.truncate(read as usize);
             if out.len() < 4 || out[..2] != [0xFF, 0xD8] {
                 return Err("jpeg: encoder wrote no JPEG".into());
+            }
+            drop(rows);
+            // Release oversized scratch memory when the machine is low on RAM.
+            if adaptive_max_edge(available_ram_mb()) <= 1024 {
+                let mut buf = self.scratch.borrow_mut();
+                if buf.capacity() > LOW_RAM_SCRATCH_CAP {
+                    buf.clear();
+                    buf.shrink_to(0);
+                }
             }
             Ok(out)
         }

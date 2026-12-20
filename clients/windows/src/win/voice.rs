@@ -1,12 +1,13 @@
 //! Windows microphone recording (built-in `winmm.dll` waveIn API) and
 //! offline/hosted WAV transcription through `ashborn.cli transcribe`.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ use crate::brain;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const VOICE_OUT_SAMPLE_RATE: u32 = 24_000;
+/// Cap recorded PCM to 60 s of 16 kHz mono PCM16 (~1.92 MB) to keep RAM bounded.
+pub const MAX_RECORD_BYTES: usize = (SAMPLE_RATE as usize) * 2 * 60;
+/// Cap queued TTS PCM to ~42 s of 24 kHz mono PCM16 (2 MB) with drop-oldest backpressure.
+pub const MAX_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 const CHANNELS: u16 = 1;
 const BITS_PER_SAMPLE: u16 = 16;
 const WAVE_FORMAT_PCM: u16 = 1;
@@ -86,27 +91,55 @@ pub struct Recorder {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Callback invoked once when sustained user speech interrupts active TTS playback.
+pub type BargeInFn = Box<dyn Fn() + Send>;
+
+struct RecordOpts {
+    stop: Arc<AtomicBool>,
+    auto_ended: Arc<AtomicBool>,
+    level_bits: Arc<AtomicU32>,
+    auto_stop: bool,
+    agent_speaking: Option<Arc<AtomicBool>>,
+    on_barge_in: Option<BargeInFn>,
+    pcm: Arc<Mutex<Vec<u8>>>,
+}
+
 impl Recorder {
     /// Start recording from the Windows default audio input device.
     pub fn start() -> Result<Self, String> {
-        Self::start_with_vad(false)
+        Self::start_with_barge_in(false, None, None)
     }
 
     /// Start recording with optional end-of-speech auto-endpointing (`auto_stop`).
     pub fn start_with_vad(auto_stop: bool) -> Result<Self, String> {
+        Self::start_with_barge_in(auto_stop, None, None)
+    }
+
+    /// Start recording with optional VAD auto-endpointing and live barge-in
+    /// callback fired when user speech interrupts `agent_speaking`.
+    pub fn start_with_barge_in(
+        auto_stop: bool,
+        agent_speaking: Option<Arc<AtomicBool>>,
+        on_barge_in: Option<BargeInFn>,
+    ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let auto_ended = Arc::new(AtomicBool::new(false));
         let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let pcm = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
-        let sf = Arc::clone(&stop_flag);
-        let ae = Arc::clone(&auto_ended);
-        let lv = Arc::clone(&level_bits);
-        let buf = Arc::clone(&pcm);
+        let opts = RecordOpts {
+            stop: Arc::clone(&stop_flag),
+            auto_ended: Arc::clone(&auto_ended),
+            level_bits: Arc::clone(&level_bits),
+            auto_stop,
+            agent_speaking,
+            on_barge_in,
+            pcm: Arc::clone(&pcm),
+        };
         let handle = std::thread::Builder::new()
             .name("ashborn-mic".into())
-            .spawn(move || record_loop(sf, ae, lv, auto_stop, buf, tx))
+            .spawn(move || record_loop(opts, tx))
             .map_err(|e| format!("mic thread: {e}"))?;
 
         match rx.recv_timeout(Duration::from_secs(2)) {
@@ -215,14 +248,16 @@ impl VadEndpoint {
     }
 }
 
-fn record_loop(
-    stop: Arc<AtomicBool>,
-    auto_ended: Arc<AtomicBool>,
-    level_bits: Arc<AtomicU32>,
-    auto_stop: bool,
-    pcm: Arc<Mutex<Vec<u8>>>,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
-) {
+fn record_loop(opts: RecordOpts, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+    let RecordOpts {
+        stop,
+        auto_ended,
+        level_bits,
+        auto_stop,
+        agent_speaking,
+        on_barge_in,
+        pcm,
+    } = opts;
     let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
     let fmt = WaveFormatEx {
         format_tag: WAVE_FORMAT_PCM,
@@ -285,6 +320,8 @@ fn record_loop(
     let _ = ready.send(Ok(()));
 
     let mut vad = VadEndpoint::new();
+    let mut barge_fired = false;
+    let mut barge_run = 0u32;
     let mut idx = 0usize;
     while !stop.load(Ordering::Relaxed) {
         let h = &mut hdrs[idx];
@@ -299,8 +336,38 @@ fn record_loop(
             let rms = chunk_rms(chunk);
             let scaled = (rms * 5.0).clamp(0.0, 1.0);
             level_bits.store(scaled.to_bits(), Ordering::Relaxed);
+            let mut hit_cap = false;
             if let Ok(mut out) = pcm.lock() {
-                out.extend_from_slice(chunk);
+                let remain = MAX_RECORD_BYTES.saturating_sub(out.len());
+                if remain > 0 {
+                    let take = n.min(remain) & !1;
+                    out.extend_from_slice(&chunk[..take]);
+                } else {
+                    hit_cap = true;
+                }
+            }
+            if hit_cap {
+                auto_ended.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            // Live barge-in: use a higher threshold while TTS is playing to cut speaker bleed.
+            if !barge_fired
+                && let (Some(speaking), Some(cb)) = (&agent_speaking, &on_barge_in)
+                && speaking.load(Ordering::Relaxed)
+            {
+                let barge_thresh = (vad.noise_floor * 7.0).max(0.032);
+                if rms >= barge_thresh {
+                    barge_run += 1;
+                    if barge_run >= 3 {
+                        barge_fired = true;
+                        cb();
+                    }
+                } else {
+                    barge_run = 0;
+                }
+            } else {
+                barge_run = 0;
             }
             if auto_stop && vad.feed(rms, 30) {
                 auto_ended.store(true, Ordering::Relaxed);
@@ -327,7 +394,11 @@ fn record_loop(
         if n > 0
             && let Ok(mut out) = pcm.lock()
         {
-            out.extend_from_slice(&backing[i][..n]);
+            let remain = MAX_RECORD_BYTES.saturating_sub(out.len());
+            let take = n.min(remain) & !1;
+            if take > 0 {
+                out.extend_from_slice(&backing[i][..take]);
+            }
         }
         unsafe {
             let _ = waveInUnprepareHeader(hwi, h, hdr_sz);
@@ -524,11 +595,59 @@ pub fn fade_out(pcm_le: &mut [u8], max_samples: usize) {
     }
 }
 
-/// Non-blocking 24 kHz mono PCM16 audio output player backed by `winmm.dll` `waveOut*`.
+#[derive(Default)]
+struct BoundedAudioQueue {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    closed: bool,
+}
+
+impl BoundedAudioQueue {
+    fn push(&mut self, pcm: Vec<u8>, max_bytes: usize) {
+        if self.closed || pcm.is_empty() {
+            return;
+        }
+        let chunk_len = pcm.len();
+        if chunk_len > max_bytes {
+            self.chunks.clear();
+            self.bytes = 0;
+            let start = (chunk_len - max_bytes) & !1;
+            let tail = pcm[start..].to_vec();
+            self.bytes = tail.len();
+            self.chunks.push_back(tail);
+            return;
+        }
+        while self.bytes + chunk_len > max_bytes {
+            if let Some(old) = self.chunks.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        self.bytes += chunk_len;
+        self.chunks.push_back(pcm);
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let item = self.chunks.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(item.len());
+        Some(item)
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Non-blocking 24 kHz mono PCM16 audio output player backed by `winmm.dll` `waveOut*`
+/// with bounded RAM queue and instant `flush()` support for barge-in.
 pub struct Player {
-    tx: Option<mpsc::Sender<Vec<u8>>>,
+    queue: Arc<Mutex<BoundedAudioQueue>>,
     stop: Arc<AtomicBool>,
+    flush: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    playing: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -539,40 +658,75 @@ struct OutChunk {
 
 impl Player {
     pub fn new(sample_rate: u32) -> Self {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let queue = Arc::new(Mutex::new(BoundedAudioQueue::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let flush = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(false));
+        let q_bg = Arc::clone(&queue);
         let stop_bg = Arc::clone(&stop);
+        let flush_bg = Arc::clone(&flush);
+        let playing_bg = Arc::clone(&playing);
         let join = std::thread::Builder::new()
             .name("ashborn-voice-out".into())
-            .spawn(move || playback_loop(rx, stop_bg, sample_rate))
+            .spawn(move || playback_loop(q_bg, stop_bg, flush_bg, playing_bg, sample_rate))
             .ok();
         Self {
-            tx: Some(tx),
+            queue,
             stop,
+            flush,
             muted,
+            playing,
             join,
         }
     }
 
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Relaxed);
+        if m {
+            self.flush();
+        }
     }
 
-    /// Enqueue mono PCM16 little-endian audio bytes for playback.
+    /// True while audio chunks are queued or actively playing.
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Shared flag reflecting whether the player is actively speaking (used by barge-in).
+    pub fn playing_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.playing)
+    }
+
+    /// Immediately interrupt current TTS playback and drop queued audio without
+    /// stopping the playback worker thread.
+    pub fn flush(&self) {
+        self.flush.store(true, Ordering::Release);
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+        self.playing.store(false, Ordering::Relaxed);
+    }
+
+    /// Enqueue mono PCM16 little-endian audio bytes for playback (bounded RAM).
     pub fn enqueue(&self, pcm_le: &[u8]) {
         if pcm_le.is_empty() || self.stop.load(Ordering::Relaxed) || self.muted.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(pcm_le.to_vec());
+        if let Ok(mut q) = self.queue.lock() {
+            q.push(pcm_le.to_vec(), MAX_QUEUED_BYTES);
+            self.playing.store(true, Ordering::Relaxed);
         }
     }
 
     /// Stop playback immediately and join the audio worker thread.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.tx.take();
+        if let Ok(mut q) = self.queue.lock() {
+            q.closed = true;
+            q.clear();
+        }
+        self.playing.store(false, Ordering::Relaxed);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -601,7 +755,13 @@ fn reap_done(hwo: *mut c_void, pending: &mut Vec<OutChunk>) {
     }
 }
 
-fn playback_loop(rx: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, sample_rate: u32) {
+fn playback_loop(
+    queue: Arc<Mutex<BoundedAudioQueue>>,
+    stop: Arc<AtomicBool>,
+    flush: Arc<AtomicBool>,
+    playing: Arc<AtomicBool>,
+    sample_rate: u32,
+) {
     let wfx = WaveFormatEx {
         format_tag: WAVE_FORMAT_PCM,
         channels: CHANNELS,
@@ -619,8 +779,25 @@ fn playback_loop(rx: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, sample_rate
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(bytes) => {
+        if flush.swap(false, Ordering::AcqRel) {
+            if !hwo.is_null() {
+                unsafe {
+                    let _ = waveOutReset(hwo);
+                }
+                reap_done(hwo, &mut pending);
+            }
+            if let Ok(mut q) = queue.lock() {
+                q.clear();
+            }
+            playing.store(false, Ordering::Relaxed);
+        }
+        let next = queue.lock().ok().map(|mut q| {
+            let item = q.pop();
+            let empty_closed = item.is_none() && q.closed;
+            (item, empty_closed, !q.chunks.is_empty())
+        });
+        match next {
+            Some((Some(bytes), _, _)) => {
                 if bytes.is_empty() {
                     continue;
                 }
@@ -631,6 +808,7 @@ fn playback_loop(rx: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, sample_rate
                     }
                 }
                 reap_done(hwo, &mut pending);
+                playing.store(true, Ordering::Relaxed);
                 let mut buf = bytes.into_boxed_slice();
                 let mut hdr = Box::new(WaveHdr {
                     data: buf.as_mut_ptr(),
@@ -656,15 +834,18 @@ fn playback_loop(rx: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, sample_rate
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Some((None, true, _)) => break,
+            _ => {
                 if !hwo.is_null() {
                     reap_done(hwo, &mut pending);
                 }
+                playing.store(!pending.is_empty(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    playing.store(false, Ordering::Relaxed);
     if !hwo.is_null() {
         while !pending.is_empty() && !stop.load(Ordering::Acquire) {
             reap_done(hwo, &mut pending);
@@ -774,6 +955,23 @@ mod tests {
             }
         }
         assert!(fired);
+    }
+
+    #[test]
+    fn bounded_audio_queue_drops_oldest_and_flushes() {
+        let mut q = BoundedAudioQueue::default();
+        q.push(vec![1u8; 6], 10);
+        q.push(vec![2u8; 6], 10);
+        assert_eq!(q.bytes, 6);
+        assert_eq!(q.chunks.len(), 1);
+        assert_eq!(q.pop().unwrap(), vec![2u8; 6]);
+        assert_eq!(q.bytes, 0);
+
+        q.push(vec![3u8; 16], 10);
+        assert_eq!(q.bytes, 10);
+        q.clear();
+        assert_eq!(q.bytes, 0);
+        assert!(q.chunks.is_empty());
     }
 
     #[test]

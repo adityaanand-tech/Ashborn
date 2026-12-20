@@ -201,6 +201,11 @@ pub struct Client<T: Transport> {
     fg_target_fn: Option<ForegroundTargetFn>,
     /// Last grounded foreground target from full-screen mode (cleared in Private mode).
     fg_target: Option<TargetBinding>,
+    /// Compact 24-byte signature `(fnv1a_64, len, [w, h])` of the last uploaded frame
+    /// to skip redundant identical frames on idle ticks.
+    last_frame_sig: Option<(u64, usize, [u32; 2])>,
+    /// Forces the next capture to upload even if bytes match (set initially and after actions).
+    dirty_after_action: bool,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -238,6 +243,8 @@ impl<T: Transport> Client<T> {
             open_fn: None,
             fg_target_fn: None,
             fg_target: None,
+            last_frame_sig: None,
+            dirty_after_action: true,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -375,6 +382,18 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture_inner(false)
+    }
+
+    /// Low-RAM / low-bandwidth capture for continuous streaming loops: skips
+    /// uploading identical JPEG bytes and redundant UIA reads when nothing
+    /// changed since the previous frame. Always uploads the first frame and
+    /// the frame immediately after any executed action.
+    pub fn capture_if_changed(&mut self) -> Result<bool, String> {
+        self.capture_inner(true)
+    }
+
+    fn capture_inner(&mut self, skip_unchanged: bool) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -400,9 +419,17 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let size = [frame.width, frame.height];
+        let sig = (jpeg_sig(&frame.jpeg), frame.jpeg.len(), size);
+        // Skip duplicate idle frame uploads when requested (saves RAM, bandwidth, and UIA reads).
+        // Always uploads the first frame and the frame right after any action.
+        if skip_unchanged && !self.dirty_after_action && self.last_frame_sig == Some(sig) {
+            return Ok(false);
+        }
+        self.last_frame_sig = Some(sig);
+        self.dirty_after_action = false;
         self.seq += 1;
         let seq = self.seq;
-        let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
@@ -604,6 +631,7 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.dirty_after_action = true;
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -908,6 +936,24 @@ impl<T: Transport> Drop for Client<T> {
     }
 }
 
+fn jpeg_sig(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let len = bytes.len();
+    hash ^= len as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    if len == 0 {
+        return hash;
+    }
+    let step = (len / 256).max(1);
+    let mut i = 0usize;
+    while i < len {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    hash
+}
+
 fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue> {
     let trimmed = raw.trim();
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
@@ -1091,6 +1137,20 @@ mod tests {
         );
         assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
         assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
+    }
+
+    #[test]
+    fn duplicate_idle_frame_is_skipped_and_post_action_frame_is_sent() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        let (t, _peer) = mem_pair();
+        let cfg = ClientConfig::new("test");
+        let mut c = Client::new(cfg, t, fakes::backends(None).0);
+        assert!(c.capture_if_changed().unwrap());
+        assert!(!c.capture_if_changed().unwrap());
+        c.dirty_after_action = true;
+        assert!(c.capture_if_changed().unwrap());
     }
 
     #[test]
