@@ -305,8 +305,8 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() || self.fg_target_fn.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables for bound or foreground target
+        if target_app.is_some() {
+            capabilities.push(CAPABILITIES[1].to_string()); // ax.elements is Private-mode only per PROTOCOL.md
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -489,12 +489,11 @@ impl<T: Transport> Client<T> {
         if let Some(target) = self.binding() {
             self.fg_target = None;
             self.send_table(target, seq, plan.region, size)?;
-        } else if let Some(fg_fn) = &mut self.fg_target_fn
-            && let Some(fg) = fg_fn()
-        {
-            self.fg_target = Some(fg);
-            // Best-effort grounding: if the foreground app closed mid-read, keep the frame.
-            let _ = self.send_table(fg, seq, plan.region, size);
+        } else if let Some(fg_fn) = &mut self.fg_target_fn {
+            // Full-screen mode: track the active external app for `ax.query` (which
+            // the brain explicitly allows without a target app). Never send
+            // `ax.elements` outside Private mode — the server rejects it.
+            self.fg_target = fg_fn();
         }
         Ok(true)
     }
@@ -599,7 +598,13 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
-                // Target app in Private mode; active foreground app in full-screen mode.
+                // Target app in Private mode; refresh active external app in full-screen mode.
+                if self.binding().is_none()
+                    && let Some(fg_fn) = &mut self.fg_target_fn
+                    && let Some(fg) = fg_fn()
+                {
+                    self.fg_target = Some(fg);
+                }
                 let (elements, frame) = match (self.binding().or(self.fg_target), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame).unwrap_or_default();
@@ -1168,6 +1173,36 @@ mod tests {
         );
         assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
         assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
+    }
+
+    #[test]
+    fn fullscreen_never_sends_ax_elements_and_refreshes_fg_target() {
+        use crate::fakes;
+        use crate::transport::{Incoming, mem_pair};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (t, mut peer) = mem_pair();
+        let cfg = ClientConfig::new("ashborn-windows/0.3");
+        let mut c = Client::new(cfg, t, fakes::backends(None).0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        c.set_foreground_target_handler(Box::new(move || {
+            calls_bg.fetch_add(1, Ordering::Relaxed);
+            Some(TargetBinding { pid: 42, start_time: 7 })
+        }));
+        assert!(c.capture_once().unwrap());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(c.fg_target, Some(TargetBinding { pid: 42, start_time: 7 }));
+        // Should see binary ScreenFrame + frame.meta, never ax.elements.
+        while let Ok(Some(msg)) = peer.recv(Duration::from_millis(20)) {
+            if let Incoming::Text(text) = msg {
+                assert!(
+                    !text.contains(ev::AX_ELEMENTS),
+                    "unexpected ax.elements in full-screen: {text}"
+                );
+            }
+        }
     }
 
     #[test]
