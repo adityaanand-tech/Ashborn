@@ -197,6 +197,32 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+/// Fast normalized RGB difference (`0.0..=1.0`) between two frames over a
+/// sampled grid. Returns `1.0` when dimensions differ.
+pub fn diff_ratio(a: &Bgra, b: &Bgra) -> f32 {
+    if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
+        return 1.0;
+    }
+    let total = a.width as usize * a.height as usize;
+    let step = (total / 512).max(1);
+    let mut diff_sum = 0u64;
+    let mut count = 0u64;
+    let mut idx = 0;
+    while idx < total {
+        let o = idx * 4;
+        diff_sum += a.data[o].abs_diff(b.data[o]) as u64
+            + a.data[o + 1].abs_diff(b.data[o + 1]) as u64
+            + a.data[o + 2].abs_diff(b.data[o + 2]) as u64;
+        count += 3;
+        idx += step;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (diff_sum as f64 / (count as f64 * 255.0)) as f32
+    }
+}
+
 /// Fast check whether a captured frame is completely black (zero RGB across an
 /// evenly spaced sample grid). Hybrid laptop GPUs occasionally emit a blank
 /// frame right after starting Windows.Graphics.Capture.
@@ -250,6 +276,20 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_ratio_reports_zero_for_identical_and_nonzero_for_changed() {
+        let a = Bgra::black(32, 32);
+        assert_eq!(diff_ratio(&a, &a), 0.0);
+        let mut b = a.clone();
+        for i in (0..b.data.len()).step_by(4) {
+            b.data[i] = 255;
+            b.data[i + 1] = 255;
+            b.data[i + 2] = 255;
+        }
+        assert!(diff_ratio(&a, &b) > 0.99);
+        assert_eq!(diff_ratio(&a, &Bgra::black(16, 16)), 1.0);
+    }
 
     #[test]
     fn is_all_black_detects_blank_frames_and_accepts_content() {

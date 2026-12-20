@@ -124,6 +124,12 @@ pub enum OverlayCue {
 /// Renders an overlay cue (`point`, `circle`, `arrow`, `highlight`, `clear`).
 pub type DrawCue = Box<dyn FnMut(OverlayCue)>;
 
+/// Executes `open "name"` on the desktop OS (returns kind: `"app"`, `"url"`, `"folder"`).
+pub type OpenFn = Box<dyn FnMut(&str) -> Result<&'static str, String>>;
+
+/// Returns the active foreground app's `TargetBinding` for UI grounding in full-screen mode.
+pub type ForegroundTargetFn = Box<dyn FnMut() -> Option<TargetBinding>>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -189,6 +195,12 @@ pub struct Client<T: Transport> {
     voice_out: Option<VoiceOut>,
     /// Optional desktop overlay renderer for `point` / v1 visual draw cues.
     draw_cue: Option<DrawCue>,
+    /// Optional OS launcher for `open "..."` commands.
+    open_fn: Option<OpenFn>,
+    /// Optional foreground-app resolver enabling UI element grounding in full-screen mode.
+    fg_target_fn: Option<ForegroundTargetFn>,
+    /// Last grounded foreground target from full-screen mode (cleared in Private mode).
+    fg_target: Option<TargetBinding>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -223,6 +235,9 @@ impl<T: Transport> Client<T> {
             confirm_ask: None,
             voice_out: None,
             draw_cue: None,
+            open_fn: None,
+            fg_target_fn: None,
+            fg_target: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -249,6 +264,14 @@ impl<T: Transport> Client<T> {
 
     pub fn set_draw_handler(&mut self, draw: DrawCue) {
         self.draw_cue = Some(draw);
+    }
+
+    pub fn set_open_handler(&mut self, open: OpenFn) {
+        self.open_fn = Some(open);
+    }
+
+    pub fn set_foreground_target_handler(&mut self, f: ForegroundTargetFn) {
+        self.fg_target_fn = Some(f);
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -406,7 +429,14 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
+            self.fg_target = None;
             self.send_table(target, seq, plan.region, size)?;
+        } else if let Some(fg_fn) = &mut self.fg_target_fn
+            && let Some(fg) = fg_fn()
+        {
+            self.fg_target = Some(fg);
+            // Best-effort grounding: if the foreground app closed mid-read, keep the frame.
+            let _ = self.send_table(fg, seq, plan.region, size);
         }
         Ok(true)
     }
@@ -710,10 +740,9 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// `open "name"`: launches an app, folder, or URL via the OS open handler when wired.
+    /// Private mode restricts `open` to the bound app (`Notepad` is `notepad.exe`).
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -723,11 +752,23 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        if self.cfg.mode == Mode::Guide {
+            return Err("bad_command: guide mode never opens apps".into());
+        }
+        if let Some(open_fn) = &mut self.open_fn {
+            let kind = open_fn(name)?;
+            let wire_kind = match kind {
+                "url" | "url-in-app" => "url",
+                "folder" => "folder",
+                _ => "app",
+            };
+            return Ok(json!({ "via": kind, "open": wire_kind }));
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let target = self.binding().or(self.fg_target).ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1050,5 +1091,30 @@ mod tests {
         );
         assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
         assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
+    }
+
+    #[test]
+    fn open_handler_executes_in_drive_and_refuses_in_guide() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        let (t1, _) = mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, t1, fakes::backends(None).0);
+        c.set_open_handler(Box::new(|name| {
+            assert_eq!(name, "youtube in brave");
+            Ok("url-in-app")
+        }));
+        let res = c.open("youtube in brave").unwrap();
+        assert_eq!(res["via"], "url-in-app");
+        assert_eq!(res["open"], "url");
+
+        let (t2, _) = mem_pair();
+        let mut cfg2 = ClientConfig::new("test");
+        cfg2.mode = Mode::Guide;
+        let mut c2 = Client::new(cfg2, t2, fakes::backends(None).0);
+        c2.set_open_handler(Box::new(|_| Ok("app")));
+        assert!(c2.open("notepad").is_err());
     }
 }

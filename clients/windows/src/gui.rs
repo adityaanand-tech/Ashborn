@@ -14,8 +14,8 @@ use std::time::Instant;
 use ashborn_client_core::consent::Gate;
 use ashborn_client_core::fakes;
 use ashborn_client_core::protocol::{DEFAULT_BRAIN_URL, Mode};
-use ashborn_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use ashborn_client_core::session::{ConfirmAsk, DrawCue, OverlayCue, VoiceOut};
+use ashborn_client_core::runner::{self, Args, DesktopHandlers, FAKE_TARGET, RunHooks};
+use ashborn_client_core::session::{ConfirmAsk, DrawCue, ForegroundTargetFn, OpenFn, OverlayCue, VoiceOut};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -1194,17 +1194,36 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         owner_token,
     };
 
+    let open_fn: OpenFn = Box::new(win::launcher::open);
+    let own_pid = std::process::id();
+    let fg_target_fn: ForegroundTargetFn = Box::new(move || {
+        let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if h.0.is_null() {
+            return None;
+        }
+        let (pid, _) = win::probe::owner_of(h);
+        if pid == 0 || pid == own_pid {
+            return None;
+        }
+        let start_time = win::probe::start_time(pid)?;
+        Some(ashborn_client_core::privacy::TargetBinding { pid, start_time })
+    });
+
     post(hwnd_raw, &shared, UiUpdate::Status(StatusTone::Busy, "Working".into()));
     let log_shared = Arc::clone(&shared);
-    let res = runner::run_with_ui(
+    let res = runner::run_with_desktop(
         CLIENT_NAME,
         &args,
         backends,
         hooks,
         drive_consent,
         Some(confirm_ask),
-        Some(voice_out),
-        Some(draw_cue),
+        DesktopHandlers {
+            voice_out: Some(voice_out),
+            draw_cue: Some(draw_cue),
+            open_fn: Some(open_fn),
+            fg_target_fn: Some(fg_target_fn),
+        },
         Some(&shared.cancel),
         |line| {
             if let Some(say) = line.strip_prefix("say: ") {

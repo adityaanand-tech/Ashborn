@@ -20,7 +20,9 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_ASHBORN, Client, ClientConfig, ConfirmAsk, DrawCue, UserMonitor, VoiceOut};
+use crate::session::{
+    ANOTHER_ASHBORN, Client, ClientConfig, ConfirmAsk, DrawCue, ForegroundTargetFn, OpenFn, UserMonitor, VoiceOut,
+};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +238,15 @@ pub fn run_with_options(
     )
 }
 
+/// Optional desktop capabilities passed to [`run_with_desktop`].
+#[derive(Default)]
+pub struct DesktopHandlers {
+    pub voice_out: Option<VoiceOut>,
+    pub draw_cue: Option<DrawCue>,
+    pub open_fn: Option<OpenFn>,
+    pub fg_target_fn: Option<ForegroundTargetFn>,
+}
+
 /// Full desktop UI session runner with Drive consent, confirmations, live voice
 /// output playback, visual draw overlay cues, and cancellation flag.
 #[allow(clippy::too_many_arguments)]
@@ -243,11 +254,41 @@ pub fn run_with_ui(
     client_name: &str,
     a: &Args,
     backends: Backends,
-    mut hooks: RunHooks,
+    hooks: RunHooks,
     drive_consent: bool,
     confirm_ask: Option<ConfirmAsk>,
     voice_out: Option<VoiceOut>,
     draw_cue: Option<DrawCue>,
+    cancel: Option<&AtomicBool>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_desktop(
+        client_name,
+        a,
+        backends,
+        hooks,
+        drive_consent,
+        confirm_ask,
+        DesktopHandlers {
+            voice_out,
+            draw_cue,
+            open_fn: None,
+            fg_target_fn: None,
+        },
+        cancel,
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_desktop(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    mut hooks: RunHooks,
+    drive_consent: bool,
+    confirm_ask: Option<ConfirmAsk>,
+    desktop: DesktopHandlers,
     cancel: Option<&AtomicBool>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
@@ -286,11 +327,17 @@ pub fn run_with_ui(
     if let Some(ask) = confirm_ask {
         c.set_confirm_handler(ask);
     }
-    if let Some(play) = voice_out {
+    if let Some(play) = desktop.voice_out {
         c.set_voice_handler(play);
     }
-    if let Some(draw) = draw_cue {
+    if let Some(draw) = desktop.draw_cue {
         c.set_draw_handler(draw);
+    }
+    if let Some(open) = desktop.open_fn {
+        c.set_open_handler(open);
+    }
+    if let Some(fg) = desktop.fg_target_fn {
+        c.set_foreground_target_handler(fg);
     }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
