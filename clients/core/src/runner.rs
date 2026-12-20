@@ -271,6 +271,7 @@ pub fn run_live_session(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.drive_consent = a.mode == Mode::Drive && drive_consent;
+    cfg.confirmations = desktop.confirmations;
     if let Some(name) = &a.private {
         let display = if cfg.platform.as_deref() == Some("windows") {
             match backends.capture.displays().as_slice() {
@@ -416,6 +417,8 @@ pub struct DesktopHandlers {
     pub draw_cue: Option<DrawCue>,
     pub open_fn: Option<OpenFn>,
     pub fg_target_fn: Option<ForegroundTargetFn>,
+    /// Override interactive confirmation prompts (`Some(false)` turns off non-critical prompts).
+    pub confirmations: Option<bool>,
 }
 
 /// Full desktop UI session runner with Drive consent, confirmations, live voice
@@ -445,6 +448,7 @@ pub fn run_with_ui(
             draw_cue,
             open_fn: None,
             fg_target_fn: None,
+            confirmations: None,
         },
         cancel,
         output,
@@ -474,6 +478,7 @@ pub fn run_with_desktop(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.drive_consent = drive_consent;
+    cfg.confirmations = desktop.confirmations;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {

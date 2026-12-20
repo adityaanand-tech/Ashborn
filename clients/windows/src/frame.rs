@@ -272,6 +272,76 @@ pub fn changed_rect(prev: &Bgra, curr: &Bgra) -> Option<[f64; 4]> {
     })
 }
 
+/// Compact 16x16 RGB sample grid (~776 bytes) for reporting `FrameMeta.changed_rect`
+/// without keeping a full multi-megabyte previous frame in RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileDigest {
+    pub width: u32,
+    pub height: u32,
+    samples: [[u8; 3]; 256],
+}
+
+impl TileDigest {
+    pub fn from_bgra(img: &Bgra) -> Self {
+        let mut samples = [[0u8; 3]; 256];
+        let w = img.width as usize;
+        let h = img.height as usize;
+        if w > 0 && h > 0 {
+            for ty in 0..16usize {
+                let y = ((ty * h) / 16 + h / 32).min(h - 1);
+                for tx in 0..16usize {
+                    let x = ((tx * w) / 16 + w / 32).min(w - 1);
+                    let o = (y * w + x) * 4;
+                    samples[ty * 16 + tx] = [img.data[o], img.data[o + 1], img.data[o + 2]];
+                }
+            }
+        }
+        Self {
+            width: img.width,
+            height: img.height,
+            samples,
+        }
+    }
+
+    /// Bounding rect `[x, y, w, h]` in frame pixels of changed tiles, or `vec![]`
+    /// when every sampled tile matches closely.
+    pub fn changed_rect(&self, prev: &TileDigest) -> Vec<i64> {
+        if self.width != prev.width || self.height != prev.height || self.width == 0 || self.height == 0 {
+            return vec![0, 0, self.width as i64, self.height as i64];
+        }
+        let mut min_tx = 16usize;
+        let mut min_ty = 16usize;
+        let mut max_tx = 0usize;
+        let mut max_ty = 0usize;
+        let mut changed = false;
+        for ty in 0..16usize {
+            for tx in 0..16usize {
+                let i = ty * 16 + tx;
+                let a = prev.samples[i];
+                let b = self.samples[i];
+                let d = a[0].abs_diff(b[0]) as u16 + a[1].abs_diff(b[1]) as u16 + a[2].abs_diff(b[2]) as u16;
+                if d > 18 {
+                    changed = true;
+                    min_tx = min_tx.min(tx);
+                    min_ty = min_ty.min(ty);
+                    max_tx = max_tx.max(tx + 1);
+                    max_ty = max_ty.max(ty + 1);
+                }
+            }
+        }
+        if !changed {
+            return Vec::new();
+        }
+        let w = self.width as i64;
+        let h = self.height as i64;
+        let x0 = (min_tx as i64 * w) / 16;
+        let y0 = (min_ty as i64 * h) / 16;
+        let x1 = ((max_tx as i64 * w + 15) / 16).min(w);
+        let y1 = ((max_ty as i64 * h + 15) / 16).min(h);
+        vec![x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)]
+    }
+}
+
 /// Choose an adaptive maximum frame edge based on available system RAM (MB).
 /// Keeps memory footprint small on low-RAM laptops while preserving full detail
 /// when memory is plentiful.
@@ -423,6 +493,26 @@ mod tests {
         let rect = changed_rect(&a, &b).unwrap();
         assert!(rect[2] >= 1.0 && rect[3] >= 1.0);
         assert!(rect[0] <= 16.0 && rect[1] <= 16.0);
+    }
+
+    #[test]
+    fn tile_digest_reports_empty_when_unchanged_and_bounds_when_changed() {
+        let a = Bgra::black(320, 160);
+        let da = TileDigest::from_bgra(&a);
+        assert_eq!(da.changed_rect(&da), Vec::<i64>::new());
+
+        let mut b = a.clone();
+        // Sampled center of tile (tx=8, ty=8) is around x=170, y=85.
+        let o = (85 * 320 + 170) * 4;
+        b.data[o] = 255;
+        let db = TileDigest::from_bgra(&b);
+        let r = db.changed_rect(&da);
+        assert_eq!(r.len(), 4);
+        assert!(r[0] <= 170 && r[0] + r[2] >= 170);
+        assert!(r[1] <= 85 && r[1] + r[3] >= 85);
+
+        let small = TileDigest::from_bgra(&Bgra::black(160, 80));
+        assert_eq!(small.changed_rect(&da), vec![0, 0, 160, 80]);
     }
 
     #[test]

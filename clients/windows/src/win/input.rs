@@ -11,7 +11,7 @@ use std::time::Duration;
 use ashborn_client_core::backend::Input;
 use ashborn_client_core::plan::{Held, PlannedEvent};
 use ashborn_client_core::privacy::TargetBinding;
-use ashborn_client_core::protocol::Mode;
+use ashborn_client_core::protocol::{Mode, Point};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -318,6 +318,15 @@ impl Input for WinInput {
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
+    }
+
+    fn pointer(&self) -> Option<Point> {
+        let mut pt = POINT::default();
+        // SAFETY: plain out-parameter query returning physical cursor coordinates.
+        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| Point {
+            x: pt.x as f64,
+            y: pt.y as f64,
+        })
     }
 }
 

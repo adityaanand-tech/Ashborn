@@ -32,6 +32,8 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Interactive safety confirmation prompts (`None` uses the brain's default, true).
+    pub confirmations: Option<bool>,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -47,6 +49,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            confirmations: None,
             owner_token: None,
         }
     }
@@ -104,6 +107,13 @@ pub enum OverlayCue {
         r: f64,
         label: String,
     },
+    Ellipse {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        label: String,
+    },
     Arrow {
         x1: f64,
         y1: f64,
@@ -111,12 +121,35 @@ pub enum OverlayCue {
         y2: f64,
         label: String,
     },
+    Line {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
     Box {
         x: f64,
         y: f64,
         w: f64,
         h: f64,
         label: String,
+    },
+    Step {
+        k: u32,
+        x: f64,
+        y: f64,
+        label: String,
+    },
+    Label {
+        x: f64,
+        y: f64,
+        text: String,
+    },
+    Answer {
+        text: String,
+    },
+    Erase {
+        id: Option<String>,
     },
     Clear,
 }
@@ -344,7 +377,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            confirmations: None,
+            confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -486,7 +519,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect: frame.changed_rect,
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -712,7 +745,11 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         if self.draw_cue.is_some()
-            && let Some(cue) = parse_overlay_cue(&c.line, self.frames.back().map(|(_, m)| m))
+            && let Some(cue) = parse_overlay_cue_with_table(
+                &c.line,
+                self.frames.back().map(|(_, m)| m),
+                self.last_table.as_ref().map(|(els, _)| els.as_slice()),
+            )
         {
             if let Some(draw) = &mut self.draw_cue {
                 draw(cue);
@@ -1015,7 +1052,7 @@ impl<T: Transport> Client<T> {
         let state = ClientState {
             held: self.b.input.held(),
             frontmost_app: privacy::frontmost_for_wire(target, &self.cfg.scope),
-            pointer: Point { x: 0.0, y: 0.0 },
+            pointer: self.b.input.pointer().unwrap_or(Point { x: 0.0, y: 0.0 }),
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus,
         };
@@ -1053,7 +1090,64 @@ fn jpeg_sig(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn unescape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Split off the first quoted `"..."` string (with `\"`, `\\`, `\n` unescaping)
+/// and return `(before_quote, Option<text>, after_quote)`.
+fn extract_quoted(input: &str) -> (&str, Option<String>, &str) {
+    let Some(start) = input.find('"') else {
+        return (input, None, "");
+    };
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let text = unescape_quoted(&input[start + 1..i]);
+            return (&input[..start], Some(text), &input[i + 1..]);
+        }
+        i += 1;
+    }
+    (&input[..start], None, "")
+}
+
+#[cfg(test)]
 fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue> {
+    parse_overlay_cue_with_table(raw, mapping, None)
+}
+
+fn parse_overlay_cue_with_table(
+    raw: &str,
+    mapping: Option<&Mapping>,
+    elements: Option<&[AxElement]>,
+) -> Option<OverlayCue> {
     let trimmed = raw.trim();
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let (verb, rest) = trimmed.split_at(end);
@@ -1064,19 +1158,25 @@ fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue>
         return Some(OverlayCue::Clear);
     }
 
-    // Extract optional trailing quoted label: `"text"`.
-    let (nums_part, label) = if let Some(q1) = rest.find('"')
-        && rest.ends_with('"')
-        && rest.len() > q1 + 1
-    {
-        (&rest[..q1], rest[q1 + 1..rest.len() - 1].to_string())
-    } else {
-        (rest, String::new())
-    };
-    let nums: Vec<f64> = nums_part
+    let (before_q, quoted, after_q) = extract_quoted(rest);
+    let label = quoted.unwrap_or_default();
+
+    // Extract optional `@id` from trailing option tokens (ignores `color=...`, `keep`, etc.).
+    let id = after_q
+        .split_whitespace()
+        .chain(before_q.split_whitespace())
+        .find_map(|tok| tok.strip_prefix('@').filter(|s| !s.is_empty()).map(str::to_string));
+
+    if verb == "erase" {
+        return Some(OverlayCue::Erase { id });
+    }
+    if verb == "answer" && !label.trim().is_empty() {
+        return Some(OverlayCue::Answer { text: label });
+    }
+
+    let tokens: Vec<&str> = before_q
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|t| !t.is_empty())
-        .filter_map(|t| t.parse::<f64>().ok())
         .collect();
 
     let to_pt = |px: f64, py: f64| -> (f64, f64) {
@@ -1089,34 +1189,127 @@ fn parse_overlay_cue(raw: &str, mapping: Option<&Mapping>) -> Option<OverlayCue>
     };
     let scale = mapping.map(|m| m.region[2] / m.frame[0].max(1) as f64).unwrap_or(1.0);
 
+    let lookup_el = |tok: &str| -> Option<(f64, f64, f64, f64)> {
+        let n: u32 = tok.strip_prefix('#')?.parse().ok()?;
+        let el = elements?.iter().find(|e| e.n == Some(n))?;
+        let (x, y) = to_pt(el.x as f64, el.y as f64);
+        Some((
+            x,
+            y,
+            (el.w as f64 * scale).max(12.0),
+            (el.h as f64 * scale).max(12.0),
+        ))
+    };
+
+    // Strip trailing option tokens like `@id`, `color=...`, `keep`, `straight`.
+    let nums: Vec<f64> = tokens
+        .iter()
+        .filter(|t| !t.starts_with('@') && !t.starts_with('#') && !t.contains('='))
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    let el_rect = tokens.iter().find_map(|t| lookup_el(t));
+
     match verb.as_str() {
         "point" if nums.len() >= 2 => {
             let (x, y) = to_pt(nums[0], nums[1]);
             Some(OverlayCue::Point { x, y })
         }
-        "circle" if nums.len() >= 3 => {
-            let (x, y) = to_pt(nums[0], nums[1]);
-            Some(OverlayCue::Circle {
-                x,
-                y,
-                r: (nums[2] * scale).max(12.0),
-                label,
-            })
+        "circle" => {
+            if let Some((x, y, w, h)) = el_rect {
+                Some(OverlayCue::Circle {
+                    x: x + w * 0.5,
+                    y: y + h * 0.5,
+                    r: (w.max(h) * 0.55).max(14.0),
+                    label,
+                })
+            } else if nums.len() >= 3 {
+                let (x, y) = to_pt(nums[0], nums[1]);
+                Some(OverlayCue::Circle {
+                    x,
+                    y,
+                    r: (nums[2] * scale).max(12.0),
+                    label,
+                })
+            } else {
+                None
+            }
         }
-        "arrow" if nums.len() >= 4 => {
+        "ellipse" => {
+            if let Some((x, y, w, h)) = el_rect {
+                Some(OverlayCue::Ellipse { x, y, w, h, label })
+            } else if nums.len() >= 4 {
+                let (x, y) = to_pt(nums[0], nums[1]);
+                Some(OverlayCue::Ellipse {
+                    x,
+                    y,
+                    w: (nums[2] * scale).max(12.0),
+                    h: (nums[3] * scale).max(12.0),
+                    label,
+                })
+            } else {
+                None
+            }
+        }
+        "arrow" => {
+            if let Some((x, y, w, h)) = el_rect {
+                let cx = x + w * 0.5;
+                let cy = y + h * 0.5;
+                Some(OverlayCue::Arrow {
+                    x1: (cx - 56.0).max(8.0),
+                    y1: (cy - 44.0).max(8.0),
+                    x2: cx,
+                    y2: cy,
+                    label,
+                })
+            } else if nums.len() >= 4 {
+                let (x1, y1) = to_pt(nums[0], nums[1]);
+                let (x2, y2) = to_pt(nums[2], nums[3]);
+                Some(OverlayCue::Arrow { x1, y1, x2, y2, label })
+            } else {
+                None
+            }
+        }
+        "line" if nums.len() >= 4 => {
             let (x1, y1) = to_pt(nums[0], nums[1]);
             let (x2, y2) = to_pt(nums[2], nums[3]);
-            Some(OverlayCue::Arrow { x1, y1, x2, y2, label })
+            Some(OverlayCue::Line { x1, y1, x2, y2 })
         }
-        "highlight" | "box" if nums.len() >= 4 => {
-            let (x, y) = to_pt(nums[0], nums[1]);
-            Some(OverlayCue::Box {
-                x,
-                y,
-                w: (nums[2] * scale).max(12.0),
-                h: (nums[3] * scale).max(12.0),
-                label,
-            })
+        "highlight" | "box" => {
+            if let Some((x, y, w, h)) = el_rect {
+                Some(OverlayCue::Box { x, y, w, h, label })
+            } else if nums.len() >= 4 {
+                let (x, y) = to_pt(nums[0], nums[1]);
+                Some(OverlayCue::Box {
+                    x,
+                    y,
+                    w: (nums[2] * scale).max(12.0),
+                    h: (nums[3] * scale).max(12.0),
+                    label,
+                })
+            } else {
+                None
+            }
+        }
+        "step" => {
+            let k = nums.first().copied().unwrap_or(1.0).round().clamp(1.0, 99.0) as u32;
+            if let Some((x, y, _, _)) = el_rect {
+                Some(OverlayCue::Step { k, x, y, label })
+            } else if nums.len() >= 3 {
+                let (x, y) = to_pt(nums[1], nums[2]);
+                Some(OverlayCue::Step { k, x, y, label })
+            } else {
+                None
+            }
+        }
+        "label" | "text" | "card" if !label.trim().is_empty() => {
+            if let Some((x, y, _, _)) = el_rect {
+                Some(OverlayCue::Label { x, y, text: label })
+            } else if nums.len() >= 2 {
+                let (x, y) = to_pt(nums[0], nums[1]);
+                Some(OverlayCue::Label { x, y, text: label })
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -1236,6 +1429,60 @@ mod tests {
         );
         assert_eq!(parse_overlay_cue("clear", Some(&m)), Some(OverlayCue::Clear));
         assert_eq!(parse_overlay_cue("click 10 20", Some(&m)), None);
+        assert_eq!(
+            parse_overlay_cue("ellipse 10 20 50 30 \"Oval\" @ov1 color=orange", Some(&m)),
+            Some(OverlayCue::Ellipse {
+                x: 21.0,
+                y: 41.0,
+                w: 100.0,
+                h: 60.0,
+                label: "Oval".into(),
+            })
+        );
+        assert_eq!(
+            parse_overlay_cue("step 2 50 60 \"Click Save\"", Some(&m)),
+            Some(OverlayCue::Step {
+                k: 2,
+                x: 101.0,
+                y: 121.0,
+                label: "Click Save".into(),
+            })
+        );
+        assert_eq!(
+            parse_overlay_cue(r#"answer "Line 1\nLine 2""#, Some(&m)),
+            Some(OverlayCue::Answer {
+                text: "Line 1\nLine 2".into(),
+            })
+        );
+        assert_eq!(
+            parse_overlay_cue("erase @ov1", Some(&m)),
+            Some(OverlayCue::Erase { id: Some("ov1".into()) })
+        );
+        let el = AxElement {
+            n: Some(7),
+            role: "button".into(),
+            title: Some("Save".into()),
+            label: None,
+            value: None,
+            placeholder: None,
+            enabled: Some(true),
+            dialog: None,
+            id: None,
+            x: 100,
+            y: 40,
+            w: 60,
+            h: 20,
+        };
+        assert_eq!(
+            parse_overlay_cue_with_table("box #7 \"Save here\"", Some(&m), Some(&[el])),
+            Some(OverlayCue::Box {
+                x: 201.0,
+                y: 81.0,
+                w: 120.0,
+                h: 40.0,
+                label: "Save here".into(),
+            })
+        );
     }
 
     #[test]

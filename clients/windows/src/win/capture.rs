@@ -280,6 +280,8 @@ pub struct WinCapture {
     monitors: Vec<Monitor>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Compact 16x16 RGB tile digest of the last encoded frame (~776 bytes) for `changed_rect`.
+    last_digest: Option<frame::TileDigest>,
 }
 
 impl Drop for WinCapture {
@@ -310,6 +312,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            last_digest: None,
         })
     }
 
@@ -364,14 +367,18 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(&mut self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let max_edge = frame::adaptive_max_edge(frame::available_ram_mb());
         let img = frame::fit(img, max_edge);
+        let digest = frame::TileDigest::from_bgra(&img);
+        let changed_rect = self.last_digest.as_ref().map(|prev| digest.changed_rect(prev));
+        self.last_digest = Some(digest);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,
+            changed_rect,
         })
     }
 }

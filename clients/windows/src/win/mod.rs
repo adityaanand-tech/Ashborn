@@ -3,6 +3,7 @@
 
 pub mod ax;
 pub mod capture;
+pub mod confirm;
 pub mod diag;
 pub mod icon;
 pub mod input;

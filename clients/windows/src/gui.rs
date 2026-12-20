@@ -63,6 +63,7 @@ const ID_MUTE: i32 = 125;
 const ID_AUTOSTOP: i32 = 126;
 const ID_LOGIN: i32 = 127;
 const ID_HOTKEY_PRESET: i32 = 128;
+const ID_CONFIRMATIONS: i32 = 129;
 const ID_CLEAR: i32 = 130;
 const ID_LOG: i32 = 131;
 const ID_COPY_ANS: i32 = 132;
@@ -346,6 +347,7 @@ struct Shared {
     settings_open: AtomicBool,
     muted: AtomicBool,
     auto_stop_mic: AtomicBool,
+    confirmations: AtomicBool,
     launch_at_login: AtomicBool,
     mode_idx: AtomicUsize,
     hotkey_idx: AtomicUsize,
@@ -375,6 +377,7 @@ struct Controls {
     topmost_chk: HWND,
     mute_chk: HWND,
     autostop_chk: HWND,
+    confirm_chk: HWND,
     login_chk: HWND,
     hotkey_cb: HWND,
     stop_btn: HWND,
@@ -591,6 +594,8 @@ fn save_ui_settings(c: &Controls) {
         == BST_CHECKED_VAL as isize;
     let auto_stop = unsafe { SendMessageW(c.autostop_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
         == BST_CHECKED_VAL as isize;
+    let confirmations = unsafe { SendMessageW(c.confirm_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
+        == BST_CHECKED_VAL as isize;
     let login = unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
         == BST_CHECKED_VAL as isize;
     let hotkey_idx = (unsafe { SendMessageW(c.hotkey_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
@@ -598,6 +603,7 @@ fn save_ui_settings(c: &Controls) {
 
     c.shared.muted.store(muted, Ordering::Relaxed);
     c.shared.auto_stop_mic.store(auto_stop, Ordering::Relaxed);
+    c.shared.confirmations.store(confirmations, Ordering::Relaxed);
     c.shared.launch_at_login.store(login, Ordering::Relaxed);
     c.shared.hotkey_idx.store(hotkey_idx, Ordering::Relaxed);
     if let Ok(pg) = c.shared.player.lock()
@@ -618,6 +624,7 @@ fn save_ui_settings(c: &Controls) {
         s.always_on_top = topmost;
         s.muted = muted;
         s.auto_stop_mic = auto_stop;
+        s.confirmations = confirmations;
         s.launch_at_login = login;
         s.hotkey_idx = hotkey_idx;
         s.drive_consented = c.shared.drive_consented.load(Ordering::Relaxed);
@@ -1198,18 +1205,10 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     let consent =
         Gate::new(ashborn_client_core::consent::default_path(), false, consent_ask).sharing(disclosure(&args));
 
-    let confirm_mode = req.mode;
-    let confirm_full_screen = req.app.trim().is_empty();
     let confirm_ask: ConfirmAsk = Box::new(move |r| {
-        let prompt = format!("{}\n\nAllow this action?", r.summary);
-        let ok = msg_box_yes_no(hwnd_from_raw(hwnd_raw), "Ashborn Safety Check", &prompt);
-        // MessageBoxW steals keyboard focus from the user's app; hand it back
-        // right away so the approved `press enter` / `type` actually hits that app
-        // instead of Ashborn (which caused repeated retries & popups).
-        if ok && confirm_mode == Mode::Drive && confirm_full_screen {
-            restore_external_focus();
-        }
-        ok
+        // Non-activating floating pill with countdown timer: never steals
+        // keyboard focus from the user's active app and never appears in screenshots.
+        win::confirm::ask(&r.summary, None)
     });
 
     if let Ok(mut pg) = shared.player.lock() {
@@ -1225,12 +1224,22 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
             p.enqueue(pcm);
         }
     });
-    let draw_cue: DrawCue = Box::new(|cue| match cue {
+    let draw_shared = Arc::clone(&shared);
+    let draw_cue: DrawCue = Box::new(move |cue| match cue {
         OverlayCue::Point { x, y } => {
             win::overlay::show_point(x.round() as i32, y.round() as i32, "Guide");
         }
         OverlayCue::Circle { x, y, r, label } => {
             win::overlay::show_circle(x.round() as i32, y.round() as i32, r.round() as i32, &label);
+        }
+        OverlayCue::Ellipse { x, y, w, h, label } => {
+            win::overlay::show_ellipse(
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+                &label,
+            );
         }
         OverlayCue::Arrow { x1, y1, x2, y2, label } => win::overlay::show_arrow(
             x1.round() as i32,
@@ -1238,6 +1247,12 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
             x2.round() as i32,
             y2.round() as i32,
             &label,
+        ),
+        OverlayCue::Line { x1, y1, x2, y2 } => win::overlay::show_line(
+            x1.round() as i32,
+            y1.round() as i32,
+            x2.round() as i32,
+            y2.round() as i32,
         ),
         OverlayCue::Box { x, y, w, h, label } => {
             let left = x.round() as i32;
@@ -1250,7 +1265,18 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
                 &label,
             );
         }
-        OverlayCue::Clear => win::overlay::clear(),
+        OverlayCue::Step { k, x, y, label } => {
+            win::overlay::show_step(k, x.round() as i32, y.round() as i32, &label);
+        }
+        OverlayCue::Label { x, y, text } => {
+            win::overlay::show_label(x.round() as i32, y.round() as i32, &text);
+        }
+        OverlayCue::Answer { text } => {
+            if !text.trim().is_empty() {
+                post(hwnd_raw, &draw_shared, UiUpdate::Answer(text));
+            }
+        }
+        OverlayCue::Erase { .. } | OverlayCue::Clear => win::overlay::clear(),
     });
 
     let hooks = RunHooks {
@@ -1309,6 +1335,7 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         draw_cue: Some(draw_cue),
         open_fn: Some(open_fn),
         fg_target_fn: Some(fg_target_fn),
+        confirmations: Some(shared.confirmations.load(Ordering::Relaxed)),
     };
     let on_line = |line: String| {
         if let Some(say) = line.strip_prefix("say: ") {
@@ -1754,6 +1781,7 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
             c.topmost_chk,
             c.mute_chk,
             c.autostop_chk,
+            c.confirm_chk,
             c.login_chk,
             c.hotkey_cb,
         ] {
@@ -1768,7 +1796,7 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
 }
 
 fn settings_open_height(open: bool) -> i32 {
-    if open { 118 } else { 0 }
+    if open { 148 } else { 0 }
 }
 
 fn layout(c: &Controls, w: i32, h: i32) {
@@ -1836,6 +1864,9 @@ fn layout(c: &Controls, w: i32, h: i32) {
             let _ = MoveWindow(c.login_chk, pad + s(198), row3 + s(2), s(92), s(22), true);
             let hk_w = (inner_w - s(294) - s(10)).max(s(96));
             let _ = MoveWindow(c.hotkey_cb, pad + inner_w - hk_w - s(10), row3, hk_w, s(160), true);
+
+            let row4 = sy + s(112);
+            let _ = MoveWindow(c.confirm_chk, pad + s(10), row4 + s(2), s(210), s(22), true);
         }
 
         let act_top = s(198) + if settings_open { settings_h + s(10) } else { 0 };
@@ -2861,7 +2892,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             let _ = SetWindowPos(c.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                         }
                     }
-                    ID_MUTE | ID_AUTOSTOP => save_ui_settings(c),
+                    ID_MUTE | ID_AUTOSTOP | ID_CONFIRMATIONS => save_ui_settings(c),
                     ID_LOGIN => {
                         let checked =
                             unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
@@ -3446,6 +3477,16 @@ fn run_inner() -> Result<(), String> {
         font_caption,
     )
     .map_err(c_err)?;
+    let confirm_chk = child(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Ask before risky actions",
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+        ID_CONFIRMATIONS,
+        font_caption,
+    )
+    .map_err(c_err)?;
     let login_chk = child(
         hwnd,
         instance,
@@ -3480,6 +3521,7 @@ fn run_inner() -> Result<(), String> {
     let init_hotkey = saved.hotkey_idx.min(HOTKEY_PRESETS.len() - 1);
     let init_muted = saved.muted;
     let init_autostop = saved.auto_stop_mic;
+    let init_confirmations = saved.confirmations;
     let init_login = saved.launch_at_login;
     unsafe {
         SendMessageW(hotkey_cb, CB_SETCURSEL, Some(WPARAM(init_hotkey)), Some(LPARAM(0)));
@@ -3489,6 +3531,14 @@ fn run_inner() -> Result<(), String> {
         if init_autostop {
             SendMessageW(
                 autostop_chk,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED_VAL)),
+                Some(LPARAM(0)),
+            );
+        }
+        if init_confirmations {
+            SendMessageW(
+                confirm_chk,
                 BM_SETCHECK,
                 Some(WPARAM(BST_CHECKED_VAL)),
                 Some(LPARAM(0)),
@@ -3633,6 +3683,7 @@ fn run_inner() -> Result<(), String> {
         settings_open: AtomicBool::new(open_settings_by_default),
         muted: AtomicBool::new(init_muted),
         auto_stop_mic: AtomicBool::new(init_autostop),
+        confirmations: AtomicBool::new(init_confirmations),
         launch_at_login: AtomicBool::new(init_login),
         mode_idx: AtomicUsize::new(init_mode),
         hotkey_idx: AtomicUsize::new(init_hotkey),
@@ -3662,6 +3713,7 @@ fn run_inner() -> Result<(), String> {
         topmost_chk,
         mute_chk,
         autostop_chk,
+        confirm_chk,
         login_chk,
         hotkey_cb,
         stop_btn,

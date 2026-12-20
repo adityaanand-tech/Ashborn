@@ -327,7 +327,16 @@ impl Accessibility for WinAx {
                 });
             }
             let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-            let role = uia::role(ct).to_string();
+            let mut role = uia::role(ct).to_string();
+            // Report real ARIA searchboxes as `AXSearchField` (matching macOS) so
+            // `press enter` inside a search box does not ask for confirmation.
+            let aria_role = el
+                .CurrentAriaRole()
+                .map(|s| s.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(role.as_str(), "field" | "combobox") && matches!(aria_role.as_str(), "searchbox" | "search") {
+                role = "AXSearchField".into();
+            }
             // Match macOS `AXSearch.focus(of:)`: fall back through Name ->
             // HelpText -> AutomationId -> nearest non-Window parent so web and
             // Electron search fields still report a meaningful title.
@@ -353,23 +362,42 @@ impl Accessibility for WinAx {
                     .trim()
                     .to_string();
             }
-            if title.is_empty()
-                && let Ok(walker) = self.uia.ControlViewWalker()
+            // Climb up to 12 ancestors to fill an empty title and capture
+            // surrounding dialog/alert context for the safety gate.
+            let mut context_parts: Vec<String> = Vec::new();
+            if let Ok(walker) = self.uia.ControlViewWalker()
                 && let Ok(mut parent) = walker.GetParentElement(&el)
             {
-                for _ in 0..6 {
+                for depth in 0..12 {
                     let pct = parent.CurrentControlType().map(|c| c.0).unwrap_or(0);
-                    if pct == crate::uia::control::WINDOW || pct == 0 {
-                        break;
-                    }
+                    let is_dialog = parent
+                        .GetCurrentPropertyValue(UIA_IsDialogPropertyId)
+                        .ok()
+                        .and_then(|v| bool::try_from(&v).ok())
+                        .unwrap_or(false)
+                        || parent
+                            .CurrentAriaRole()
+                            .map(|s| {
+                                matches!(
+                                    s.to_string().trim().to_ascii_lowercase().as_str(),
+                                    "dialog" | "alertdialog"
+                                )
+                            })
+                            .unwrap_or(false);
                     let pname = parent
                         .CurrentName()
                         .map(|s| s.to_string())
                         .unwrap_or_default()
                         .trim()
                         .to_string();
-                    if !pname.is_empty() {
-                        title = pname;
+                    if depth < 6 && title.is_empty() && pct != crate::uia::control::WINDOW && pct != 0 && !pname.is_empty()
+                    {
+                        title = pname.clone();
+                    }
+                    if is_dialog && !pname.is_empty() && !context_parts.contains(&pname) {
+                        context_parts.push(pname);
+                    }
+                    if pct == crate::uia::control::WINDOW || pct == 0 {
                         break;
                     }
                     let Ok(next) = walker.GetParentElement(&parent) else {
@@ -379,10 +407,16 @@ impl Accessibility for WinAx {
                 }
             }
             let title: String = title.chars().take(120).collect();
+            let context = if context_parts.is_empty() {
+                None
+            } else {
+                let joined = context_parts.join(" — ");
+                Some(joined.chars().take(240).collect())
+            };
             Some(AxFocus {
                 role,
                 title,
-                context: None,
+                context,
                 after_cmd: None,
             })
         }

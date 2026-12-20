@@ -134,6 +134,7 @@ pub struct Settings {
     pub drive_consented: bool,
     pub muted: bool,
     pub auto_stop_mic: bool,
+    pub confirmations: bool,
     pub launch_at_login: bool,
     pub onboarding_done: bool,
     pub hotkey_idx: usize,
@@ -152,6 +153,7 @@ impl Default for Settings {
             drive_consented: false,
             muted: false,
             auto_stop_mic: true,
+            confirmations: true,
             launch_at_login: false,
             onboarding_done: false,
             hotkey_idx: 0,
@@ -321,6 +323,7 @@ pub fn save_to(path: &Path, s: &Settings) -> Result<(), String> {
     out.push_str(&format!("  \"drive_consented\": {},\n", s.drive_consented));
     out.push_str(&format!("  \"muted\": {},\n", s.muted));
     out.push_str(&format!("  \"auto_stop_mic\": {},\n", s.auto_stop_mic));
+    out.push_str(&format!("  \"confirmations\": {},\n", s.confirmations));
     out.push_str(&format!("  \"launch_at_login\": {},\n", s.launch_at_login));
     out.push_str(&format!("  \"onboarding_done\": {},\n", s.onboarding_done));
     out.push_str(&format!("  \"hotkey_idx\": {},\n", s.hotkey_idx.min(2)));
@@ -405,6 +408,7 @@ pub fn load_from(path: &Path) -> Result<Settings, String> {
             "drive_consented" => s.drive_consented = p.parse_bool()?,
             "muted" => s.muted = p.parse_bool()?,
             "auto_stop_mic" => s.auto_stop_mic = p.parse_bool()?,
+            "confirmations" => s.confirmations = p.parse_bool()?,
             "launch_at_login" => s.launch_at_login = p.parse_bool()?,
             "onboarding_done" => s.onboarding_done = p.parse_bool()?,
             "hotkey_idx" => s.hotkey_idx = (p.parse_u64()? as usize).min(2),
@@ -779,6 +783,7 @@ mod tests {
             drive_consented: true,
             muted: true,
             auto_stop_mic: false,
+            confirmations: false,
             launch_at_login: true,
             onboarding_done: true,
             hotkey_idx: 1,
@@ -804,6 +809,7 @@ mod tests {
         assert!(loaded.drive_consented);
         assert!(loaded.muted);
         assert!(!loaded.auto_stop_mic);
+        assert!(!loaded.confirmations);
         assert!(loaded.launch_at_login);
         assert!(loaded.onboarding_done);
         assert_eq!(loaded.hotkey_idx, 1);

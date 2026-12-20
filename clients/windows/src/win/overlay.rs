@@ -76,7 +76,11 @@ enum OverlayShape {
     Point(i32, i32),
     Box { x: i32, y: i32, w: i32, h: i32 },
     Circle { cx: i32, cy: i32, r: i32 },
+    Ellipse { x: i32, y: i32, w: i32, h: i32 },
+    Line { x1: i32, y1: i32, x2: i32, y2: i32 },
     Arrow { x1: i32, y1: i32, x2: i32, y2: i32 },
+    Step { k: u32, x: i32, y: i32 },
+    Label { x: i32, y: i32 },
 }
 
 #[derive(Clone)]
@@ -156,20 +160,24 @@ fn cue_bounds(c: &OverlayCue) -> (i32, i32, i32, i32) {
     let extra_top = if c.label.trim().is_empty() { 0 } else { 32 };
     match c.shape {
         OverlayShape::Point(x, y) => (x - 24, y - 24 - extra_top, x + 28 + extra_w, y + 28),
-        OverlayShape::Box { x, y, w, h } => (x - 10, y - 10 - extra_top, (x + w + 10).max(x + extra_w), y + h + 10),
+        OverlayShape::Box { x, y, w, h } | OverlayShape::Ellipse { x, y, w, h } => {
+            (x - 10, y - 10 - extra_top, (x + w + 10).max(x + extra_w), y + h + 10)
+        }
         OverlayShape::Circle { cx, cy, r } => (
             cx - r - 12,
             cy - r - 12 - extra_top,
             (cx + r + 12).max(cx - r + extra_w),
             cy + r + 12,
         ),
-        OverlayShape::Arrow { x1, y1, x2, y2 } => {
+        OverlayShape::Arrow { x1, y1, x2, y2 } | OverlayShape::Line { x1, y1, x2, y2 } => {
             let l = x1.min(x2) - 18;
             let t = y1.min(y2) - 18 - extra_top;
             let r = (x1.max(x2) + 18).max(l + extra_w);
             let b = y1.max(y2) + 18;
             (l, t, r, b)
         }
+        OverlayShape::Step { x, y, .. } => (x - 20, y - 20, x + 24 + extra_w, y + 20),
+        OverlayShape::Label { x, y } => (x - 4, y - 4, x + extra_w.max(120), y + 32),
     }
 }
 
@@ -234,6 +242,32 @@ impl Canvas {
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     self.blend(x, y, rgb[0], rgb[1], rgb[2], a * cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_ellipse(&mut self, rect: [f32; 4], stroke: f32, rgb: [u8; 3], a: f32) {
+        let [x, y, w, h] = rect;
+        let rx = (w * 0.5).max(1.0);
+        let ry = (h * 0.5).max(1.0);
+        let cx = x + rx;
+        let cy = y + ry;
+        let half = stroke * 0.5;
+        let pad = half + 2.0;
+        for py in (y - pad).floor() as i32..=(y + h + pad).ceil() as i32 {
+            for px in (x - pad).floor() as i32..=(x + w + pad).ceil() as i32 {
+                let nx = ((px as f32 + 0.5) - cx) / rx;
+                let ny = ((py as f32 + 0.5) - cy) / ry;
+                let len = nx.hypot(ny);
+                if len < 0.0001 {
+                    continue;
+                }
+                let grad = (nx / rx).hypot(ny / ry).max(0.0001);
+                let dist = ((len - 1.0) / grad).abs() - half;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(px, py, rgb[0], rgb[1], rgb[2], a * cov);
                 }
             }
         }
@@ -612,6 +646,39 @@ fn render_frame(hwnd: HWND) {
                     canvas.draw_pill_text(&cue.label, cx - r - origin_x, cy - r - origin_y - 32, font_raw, alpha);
                 }
             }
+            OverlayShape::Ellipse { x, y, w, h } => {
+                let lx = (x - origin_x) as f32;
+                let ly = (y - origin_y) as f32;
+                canvas.stroke_ellipse([lx, ly, w as f32, h as f32], 5.5, [255, 143, 97], 0.35 * alpha);
+                canvas.stroke_ellipse([lx, ly, w as f32, h as f32], 2.8, [255, 98, 51], alpha);
+                if !cue.label.trim().is_empty() {
+                    canvas.draw_pill_text(&cue.label, x - origin_x, (y - origin_y) - 30, font_raw, alpha);
+                }
+            }
+            OverlayShape::Line { x1, y1, x2, y2 } => {
+                let from = ((x1 - origin_x) as f32, (y1 - origin_y) as f32);
+                let to = ((x2 - origin_x) as f32, (y2 - origin_y) as f32);
+                canvas.draw_segment(from, to, 5.5, [255, 143, 97], 0.32 * alpha);
+                canvas.draw_segment(from, to, 3.0, [255, 98, 51], alpha);
+            }
+            OverlayShape::Step { k, x, y } => {
+                let lx = (x - origin_x) as f32;
+                let ly = (y - origin_y) as f32;
+                canvas.fill_circle(lx, ly + 1.5, 15.0, [21, 23, 28], 0.18 * alpha);
+                canvas.fill_circle(lx, ly, 14.0, [255, 98, 51], alpha);
+                canvas.stroke_circle(lx, ly, 14.0, 2.0, [255, 255, 255], 0.96 * alpha);
+                let badge = if cue.label.trim().is_empty() {
+                    format!("Step {k}")
+                } else {
+                    format!("{k}. {}", cue.label.trim())
+                };
+                canvas.draw_pill_text(&badge, (x - origin_x) + 19, (y - origin_y) - 13, font_raw, alpha);
+            }
+            OverlayShape::Label { x, y } => {
+                if !cue.label.trim().is_empty() {
+                    canvas.draw_pill_text(&cue.label, x - origin_x, y - origin_y, font_raw, alpha);
+                }
+            }
             OverlayShape::Arrow { x1, y1, x2, y2 } => {
                 let from = ((x1 - origin_x) as f32, (y1 - origin_y) as f32);
                 let to = ((x2 - origin_x) as f32, (y2 - origin_y) as f32);
@@ -825,6 +892,63 @@ pub fn show_arrow(x1: i32, y1: i32, x2: i32, y2: i32, label: &str) {
         OverlayCue {
             shape: OverlayShape::Arrow { x1, y1, x2, y2 },
             label: label.to_string(),
+            created_at: Instant::now(),
+            duration_ms: GUIDE_CUE_MS,
+        },
+        false,
+    );
+}
+
+/// Show a Guide-mode ellipse bounded by `[x, y, w, h]` in physical screen pixels.
+pub fn show_ellipse(x: i32, y: i32, w: i32, h: i32, label: &str) {
+    push_cue(
+        OverlayCue {
+            shape: OverlayShape::Ellipse {
+                x,
+                y,
+                w: w.max(16),
+                h: h.max(16),
+            },
+            label: label.to_string(),
+            created_at: Instant::now(),
+            duration_ms: GUIDE_CUE_MS,
+        },
+        false,
+    );
+}
+
+/// Show a Guide-mode line segment from `(x1, y1)` to `(x2, y2)` in physical screen pixels.
+pub fn show_line(x1: i32, y1: i32, x2: i32, y2: i32) {
+    push_cue(
+        OverlayCue {
+            shape: OverlayShape::Line { x1, y1, x2, y2 },
+            label: String::new(),
+            created_at: Instant::now(),
+            duration_ms: GUIDE_CUE_MS,
+        },
+        false,
+    );
+}
+
+/// Show a numbered step badge at `(x, y)` in physical screen pixels.
+pub fn show_step(k: u32, x: i32, y: i32, label: &str) {
+    push_cue(
+        OverlayCue {
+            shape: OverlayShape::Step { k, x, y },
+            label: label.to_string(),
+            created_at: Instant::now(),
+            duration_ms: GUIDE_CUE_MS,
+        },
+        false,
+    );
+}
+
+/// Show a short text tag pill at `(x, y)` in physical screen pixels.
+pub fn show_label(x: i32, y: i32, text: &str) {
+    push_cue(
+        OverlayCue {
+            shape: OverlayShape::Label { x, y },
+            label: text.to_string(),
             created_at: Instant::now(),
             duration_ms: GUIDE_CUE_MS,
         },

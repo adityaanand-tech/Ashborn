@@ -3,7 +3,7 @@
 
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode, Point};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -14,6 +14,9 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// Changed region `[x, y, w, h]` in frame pixels, `Some([])` when unchanged,
+    /// or `None` when the backend does not report diffs.
+    pub changed_rect: Option<Vec<i64>>,
 }
 
 pub trait Capture {
@@ -86,6 +89,10 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    /// Current pointer coordinates in global screen space, if supported.
+    fn pointer(&self) -> Option<Point> {
+        None
     }
 }
 
