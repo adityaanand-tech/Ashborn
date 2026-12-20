@@ -980,8 +980,13 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_focus_state(&mut self) -> Result<(), String> {
-        let target = self.binding().or(self.fg_target);
-        let mut ax_focus = self.b.ax.focused(target);
+        let bound = self.binding();
+        let target = bound.or(self.fg_target);
+        // In Private mode, restrict focus reads strictly to the bound target.
+        // In full-screen mode pass `None` so Chromium/Electron child renderer
+        // PIDs are not discarded (the OS backend still skips Ashborn's own PID
+        // and never reads password field names or values).
+        let mut ax_focus = self.b.ax.focused(bound);
         if let Some(f) = &mut ax_focus {
             f.after_cmd = self.last_cmd_id.clone();
         }

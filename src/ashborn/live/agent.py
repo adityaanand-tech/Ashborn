@@ -669,6 +669,34 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    async def _wait_for_fresh_focus(self, line: str) -> None:
+        """After a focus-moving action (e.g. click on a search box), wait briefly
+        for the client's post-click `ax_focus` report to cross FOCUS_REPORT_LAG_S
+        before running a space-containing `type` or `press enter`, avoiding spurious
+        '(the focused element is unknown)' confirmation popups."""
+        from ..safety.gate import presses_focus
+        from ..server.dispatch import FOCUS_REPORT_LAG_S
+
+        focus_moved_t = getattr(self.s, "focus_moved_t", 0.0)
+        if not focus_moved_t:
+            return
+        target_t = focus_moved_t + FOCUS_REPORT_LAG_S + 0.05
+        # Only wait while inside the post-click focus settle window; if that
+        # window already passed, proceed immediately without extra latency.
+        if time.monotonic() > target_t + 0.4:
+            return
+        frame = self.s.ring.newest()
+        p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
+        if not isinstance(p, Command) or not presses_focus(p):
+            return
+        deadline = min(target_t + 0.4, time.monotonic() + FOCUS_REPORT_LAG_S + 0.45)
+        while time.monotonic() < deadline:
+            state_t = getattr(self.s, "state_t", 0.0)
+            ax_focus = getattr(self.s, "state", {}).get("ax_focus")
+            if state_t >= target_t and isinstance(ax_focus, dict) and ax_focus.get("role"):
+                return
+            await asyncio.sleep(0.05)
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -699,6 +727,7 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    await self._wait_for_fresh_focus(resolved)
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)

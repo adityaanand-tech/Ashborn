@@ -67,3 +67,29 @@ def test_unreadable_reply_retry_preserves_prior_feedback_and_zoom_images():
     retry_ctx = brain.provider.calls[1]["messages"][1].content
     assert "prior screen hint" in retry_ctx
     assert "could not be read by the model server" in retry_ctx
+
+
+def test_live_wait_for_fresh_focus_waits_for_post_click_ax_focus():
+    import time as _time
+    from types import SimpleNamespace
+    from ashborn.live.agent import LiveAgent
+
+    class _Ring:
+        def newest(self):
+            return Frame(jpeg=b"x", width=1280, height=720, t=0.0, seq=1)
+
+    now = _time.monotonic()
+    sess = SimpleNamespace(ring=_Ring(), focus_moved_t=now - 1.3, state_t=now, state={"ax_focus": {"role": "field"}})
+    agent = LiveAgent.__new__(LiveAgent)
+    agent.s = sess
+    t0 = _time.monotonic()
+    asyncio.run(agent._wait_for_fresh_focus('type "Zee News"'))
+    assert _time.monotonic() - t0 < 0.25
+
+    # Stale window already expired: never stalls.
+    sess2 = SimpleNamespace(ring=_Ring(), focus_moved_t=now - 10.0, state_t=0.0, state={})
+    agent.s = sess2
+    t1 = _time.monotonic()
+    asyncio.run(agent._wait_for_fresh_focus('type "Zee News"'))
+    assert _time.monotonic() - t1 < 0.25
+

@@ -327,7 +327,9 @@ pub fn run_live_session(
     let mut log_idx = 0usize;
     let mut res_idx = 0usize;
     let mut last_frame = Instant::now();
+    let mut last_focus = Instant::now();
     let frame_interval = Duration::from_secs(1);
+    let focus_interval = Duration::from_millis(350);
 
     let outcome = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -391,6 +393,9 @@ pub fn run_live_session(
         if last_frame.elapsed() >= frame_interval {
             last_frame = Instant::now();
             let _ = c.capture_if_changed();
+        }
+        if last_focus.elapsed() >= focus_interval {
+            last_focus = Instant::now();
             let _ = c.report_focus();
         }
     };

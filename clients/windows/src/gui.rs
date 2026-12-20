@@ -1044,6 +1044,7 @@ fn restore_external_focus() {
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(ext);
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
