@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml"><img src="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/adityaanand-tech/freefall/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.8-FF6233" alt="Release v0.3.8"></a>
+  <a href="https://github.com/adityaanand-tech/freefall/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.9-FF6233" alt="Release v0.3.9"></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue" alt="License: Apache-2.0 and MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20silicon-black?logo=apple" alt="macOS 14 or later">
@@ -46,7 +46,7 @@
 
 ## Install
 
-Latest release: **[v0.3.8](https://github.com/adityaanand-tech/freefall/releases/latest)**
+Latest release: **[v0.3.9](https://github.com/adityaanand-tech/freefall/releases/latest)**
 
 <p align="center">
   <a href="https://github.com/adityaanand-tech/freefall/releases/latest/download/Ashborn-windows-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(.msi)-0078D4?style=for-the-badge&logo=windows" alt="Download Ashborn for Windows (MSI)"></a>
