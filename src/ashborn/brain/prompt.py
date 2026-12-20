@@ -130,6 +130,20 @@ SYSTEM_PROMPT = _platform_prompt()
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
 _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+_WINDOWS_START_LINE = (
+    "- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."
+)
+_WINDOWS_OPEN_LINES = (
+    '- To open an app, website, or folder, or to switch to a running app, write open "Name" '
+    '(open "notepad", open "youtube in brave", open "Downloads", open "https://example.com"). '
+    "Prefer open over pressing win and searching Start.\n"
+    "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, "
+    "alt+tab switches apps."
+)
+OPEN_COMMAND_LINE_WINDOWS = (
+    'open "https://example.com" or open "youtube in brave"\n'
+    'open "Name"               (open an app, folder, or switch to a running app: open "notepad", open "Downloads")\n'
+)
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
@@ -285,6 +299,10 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    elif app_client and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", OPEN_COMMAND_LINE_WINDOWS + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
