@@ -703,7 +703,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum Ashborn {
-    public static let version = "0.3.4"
+    public static let version = "0.3.5"
     public static let clientName = "Ashborn.app/0.3"
     /// Value put in kCGEventSourceUserData on every event Ashborn posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
