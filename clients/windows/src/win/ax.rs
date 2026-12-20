@@ -328,10 +328,57 @@ impl Accessibility for WinAx {
             }
             let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
             let role = uia::role(ct).to_string();
-            let title = el
+            // Match macOS `AXSearch.focus(of:)`: fall back through Name ->
+            // HelpText -> AutomationId -> nearest non-Window parent so web and
+            // Electron search fields still report a meaningful title.
+            let mut title = el
                 .CurrentName()
-                .map(|s| s.to_string().chars().take(120).collect::<String>())
-                .unwrap_or_default();
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                title = el
+                    .CurrentHelpText()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+            if title.is_empty() {
+                title = el
+                    .CurrentAutomationId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+            if title.is_empty()
+                && let Ok(walker) = self.uia.ControlViewWalker()
+                && let Ok(mut parent) = walker.GetParentElement(&el)
+            {
+                for _ in 0..6 {
+                    let pct = parent.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                    if pct == crate::uia::control::WINDOW || pct == 0 {
+                        break;
+                    }
+                    let pname = parent
+                        .CurrentName()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !pname.is_empty() {
+                        title = pname;
+                        break;
+                    }
+                    let Ok(next) = walker.GetParentElement(&parent) else {
+                        break;
+                    };
+                    parent = next;
+                }
+            }
+            let title: String = title.chars().take(120).collect();
             Some(AxFocus {
                 role,
                 title,

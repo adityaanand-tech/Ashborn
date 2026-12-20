@@ -203,6 +203,8 @@ pub struct Client<T: Transport> {
     fg_target: Option<TargetBinding>,
     /// Last command ID executed by this session (sent as `ax_focus.after_cmd`).
     last_cmd_id: Option<String>,
+    /// Last emitted `ax_focus` state for change-only deduplication (Mac parity).
+    last_focus_state: Option<AxFocus>,
     /// Compact 24-byte signature `(fnv1a_64, len, [w, h])` of the last uploaded frame
     /// to skip redundant identical frames on idle ticks.
     last_frame_sig: Option<(u64, usize, [u32; 2])>,
@@ -248,6 +250,7 @@ impl<T: Transport> Client<T> {
             fg_target_fn: None,
             fg_target: None,
             last_cmd_id: None,
+            last_focus_state: None,
             last_frame_sig: None,
             dirty_after_action: true,
             audio_seq: 0,
@@ -311,6 +314,15 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // ax.elements is Private-mode only per PROTOCOL.md
         }
+        // Mac parity (`Ashborn.capabilities` + `ClientSession.capabilities`):
+        // advertise Live audio, voice playback, and overlay drawing when wired.
+        if self.voice_out.is_some() {
+            capabilities.push("live".to_string());
+            capabilities.push("voice.out".to_string());
+        }
+        if self.draw_cue.is_some() {
+            capabilities.push("draw".to_string());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -332,6 +344,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: None,
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -990,11 +1003,15 @@ impl<T: Transport> Client<T> {
         if let Some(f) = &mut ax_focus {
             f.after_cmd = self.last_cmd_id.clone();
         }
-        // Only emit when we have a focus reading (keeps existing Private-mode
-        // protocol tests free of extra `client.state` envelopes).
-        if ax_focus.is_none() {
+        // Only emit when we have a focus reading AND it changed (keeps traffic
+        // low and avoids extra envelopes in tests, matching Mac `publishState`).
+        let Some(ref focus_val) = ax_focus else {
+            return Ok(());
+        };
+        if self.last_focus_state.as_ref() == Some(focus_val) {
             return Ok(());
         }
+        self.last_focus_state = Some(focus_val.clone());
         let state = ClientState {
             held: self.b.input.held(),
             frontmost_app: privacy::frontmost_for_wire(target, &self.cfg.scope),
