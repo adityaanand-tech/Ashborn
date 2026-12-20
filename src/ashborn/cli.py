@@ -1580,7 +1580,9 @@ def build_parser() -> argparse.ArgumentParser:
     tr = sub.add_parser("transcribe", help="transcribe a 16-bit PCM WAV file using the configured STT")
     tr.add_argument("wav", help="path to a 16-bit PCM WAV file")
     tr.add_argument("--config", help="TOML config path")
-    tr.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or gemini:gemini-3.5-flash-lite")
+    tr.add_argument(
+        "--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or gemini:gemini-3.5-flash-lite"
+    )
     tr.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     tr.set_defaults(func=cmd_transcribe)
     from .update import add_parser as add_update_parser

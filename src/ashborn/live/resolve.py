@@ -403,7 +403,9 @@ class Resolver:
             except Exception as exc:
                 import sys
 
-                print(f"grounder failed ({self.grounder.name}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                print(
+                    f"grounder failed ({self.grounder.name}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True
+                )
             # If native gemini-computer-use fails (e.g. model lacks computerUse tool),
             # fall back once to plain vision pointing on the same Gemini key/model.
             if pt is None and self.grounder.spec.startswith("gemini-computer-use:"):
@@ -418,7 +420,11 @@ class Resolver:
                 except Exception as exc:
                     import sys
 
-                    print(f"grounder fallback failed ({fb_spec}): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    print(
+                        f"grounder fallback failed ({fb_spec}): {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             if pt:
                 self.stats["grounder"] += 1
                 return Found(
