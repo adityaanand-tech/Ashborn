@@ -15,7 +15,7 @@
 
 use ashborn_client_core::backend::{Accessibility, AxAction};
 use ashborn_client_core::privacy::{AxNode, TargetBinding};
-use ashborn_client_core::protocol::AxElement;
+use ashborn_client_core::protocol::{AxElement, AxFocus};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
@@ -301,5 +301,43 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+
+    fn focused(&mut self, target: Option<TargetBinding>) -> Option<AxFocus> {
+        // SAFETY: read-only UIA query on the focused element. Never reads
+        // ValuePattern or names of password fields.
+        unsafe {
+            let el = self.uia.GetFocusedElement().ok()?;
+            let pid = el.CurrentProcessId().ok()? as u32;
+            if pid == 0 || pid == std::process::id() {
+                return None;
+            }
+            if let Some(t) = target
+                && (pid != t.pid || probe::start_time(pid) != Some(t.start_time))
+            {
+                return None;
+            }
+            let is_password = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            if is_password {
+                return Some(AxFocus {
+                    role: "password".into(),
+                    title: String::new(),
+                    context: None,
+                    after_cmd: None,
+                });
+            }
+            let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let role = uia::role(ct).to_string();
+            let title = el
+                .CurrentName()
+                .map(|s| s.to_string().chars().take(120).collect::<String>())
+                .unwrap_or_default();
+            Some(AxFocus {
+                role,
+                title,
+                context: None,
+                after_cmd: None,
+            })
+        }
     }
 }

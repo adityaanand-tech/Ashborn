@@ -201,6 +201,8 @@ pub struct Client<T: Transport> {
     fg_target_fn: Option<ForegroundTargetFn>,
     /// Last grounded foreground target from full-screen mode (cleared in Private mode).
     fg_target: Option<TargetBinding>,
+    /// Last command ID executed by this session (sent as `ax_focus.after_cmd`).
+    last_cmd_id: Option<String>,
     /// Compact 24-byte signature `(fnv1a_64, len, [w, h])` of the last uploaded frame
     /// to skip redundant identical frames on idle ticks.
     last_frame_sig: Option<(u64, usize, [u32; 2])>,
@@ -245,6 +247,7 @@ impl<T: Transport> Client<T> {
             open_fn: None,
             fg_target_fn: None,
             fg_target: None,
+            last_cmd_id: None,
             last_frame_sig: None,
             dirty_after_action: true,
             audio_seq: 0,
@@ -495,6 +498,7 @@ impl<T: Transport> Client<T> {
             // `ax.elements` outside Private mode — the server rejects it.
             self.fg_target = fg_fn();
         }
+        let _ = self.send_focus_state();
         Ok(true)
     }
 
@@ -662,11 +666,14 @@ impl<T: Transport> Client<T> {
         }
         let results = std::mem::take(&mut self.finished);
         self.results.extend(results.iter().cloned());
-        self.send(ev::COMMAND_RESULTS, &CommandResults { results })
+        self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
+        let _ = self.report_focus();
+        Ok(())
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.last_cmd_id = Some(c.cmd_id.clone());
         self.dirty_after_action = true;
         let at = self.now();
         match outcome {
@@ -955,6 +962,40 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
+        };
+        self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Report live UI focus (`client.state.ax_focus`) so the brain's safety gate
+    /// knows whether `press enter` lands in a search/address bar or an unknown control.
+    pub fn report_focus(&mut self) -> Result<(), String> {
+        if self.binding().is_none()
+            && let Some(fg_fn) = &mut self.fg_target_fn
+            && let Some(fg) = fg_fn()
+        {
+            self.fg_target = Some(fg);
+        }
+        self.send_focus_state()
+    }
+
+    fn send_focus_state(&mut self) -> Result<(), String> {
+        let target = self.binding().or(self.fg_target);
+        let mut ax_focus = self.b.ax.focused(target);
+        if let Some(f) = &mut ax_focus {
+            f.after_cmd = self.last_cmd_id.clone();
+        }
+        // Only emit when we have a focus reading (keeps existing Private-mode
+        // protocol tests free of extra `client.state` envelopes).
+        if ax_focus.is_none() {
+            return Ok(());
+        }
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: privacy::frontmost_for_wire(target, &self.cfg.scope),
+            pointer: Point { x: 0.0, y: 0.0 },
+            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus,
         };
         self.send(ev::CLIENT_STATE, &state)
     }

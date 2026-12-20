@@ -1197,9 +1197,18 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     let consent =
         Gate::new(ashborn_client_core::consent::default_path(), false, consent_ask).sharing(disclosure(&args));
 
+    let confirm_mode = req.mode;
+    let confirm_full_screen = req.app.trim().is_empty();
     let confirm_ask: ConfirmAsk = Box::new(move |r| {
         let prompt = format!("{}\n\nAllow this action?", r.summary);
-        msg_box_yes_no(hwnd_from_raw(hwnd_raw), "Ashborn Safety Check", &prompt)
+        let ok = msg_box_yes_no(hwnd_from_raw(hwnd_raw), "Ashborn Safety Check", &prompt);
+        // MessageBoxW steals keyboard focus from the user's app; hand it back
+        // right away so the approved `press enter` / `type` actually hits that app
+        // instead of Ashborn (which caused repeated retries & popups).
+        if ok && confirm_mode == Mode::Drive && confirm_full_screen {
+            restore_external_focus();
+        }
+        ok
     });
 
     if let Ok(mut pg) = shared.player.lock() {

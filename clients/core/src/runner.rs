@@ -391,6 +391,7 @@ pub fn run_live_session(
         if last_frame.elapsed() >= frame_interval {
             last_frame = Instant::now();
             let _ = c.capture_if_changed();
+            let _ = c.report_focus();
         }
     };
 
