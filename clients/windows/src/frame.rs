@@ -197,6 +197,26 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+/// Fast check whether a captured frame is completely black (zero RGB across an
+/// evenly spaced sample grid). Hybrid laptop GPUs occasionally emit a blank
+/// frame right after starting Windows.Graphics.Capture.
+pub fn is_all_black(img: &Bgra) -> bool {
+    let total = img.width as usize * img.height as usize;
+    if total == 0 || img.data.len() < total * 4 {
+        return true;
+    }
+    let step = (total / 256).max(1);
+    let mut idx = 0;
+    while idx < total {
+        let o = idx * 4;
+        if img.data[o] != 0 || img.data[o + 1] != 0 || img.data[o + 2] != 0 {
+            return false;
+        }
+        idx += step;
+    }
+    true
+}
+
 /// Why Windows.Graphics.Capture cannot start, or None when it can (public
 /// #1266, from public #1013). `session`: this process's Windows session id;
 /// `supported`: what `GraphicsCaptureSession::IsSupported` returned. The
@@ -230,6 +250,14 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_all_black_detects_blank_frames_and_accepts_content() {
+        assert!(is_all_black(&Bgra::black(16, 16)));
+        let mut lit = Bgra::black(16, 16);
+        lit.data[4 * 4] = 12; // non-zero blue channel
+        assert!(!is_all_black(&lit));
+    }
 
     #[test]
     fn capture_in_session_zero_names_the_session_not_the_windows_version() {

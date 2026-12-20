@@ -188,7 +188,14 @@ impl Stream {
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
-                    self.last = Some(img?);
+                    let img = img?;
+                    // Hybrid GPUs can emit an all-black frame immediately after
+                    // StartCapture; wait briefly for a real frame before latching it.
+                    if self.last.is_none() && frame::is_all_black(&img) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    self.last = Some(img);
                 }
             }
             if self.last.is_some() || Instant::now() >= deadline {
