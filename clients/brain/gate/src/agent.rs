@@ -176,7 +176,7 @@ mod tests {
         "uvx ashborn run --live --yes-live --text hi",
         "uv tool run ashborn run --live --yes-live",
         "~/.local/bin/ashborn run --live --yes-live --text hi",
-        "fr''eefall run --live --yes-live --text hi",
+        "as''hborn run --live --yes-live --text hi",
         "cd ~; ashborn run --live --yes-live --text hi",
         "true && ashborn run --live --no-confirm --text hi",
         "ashborn-client connect --mode drive --confirmations off",

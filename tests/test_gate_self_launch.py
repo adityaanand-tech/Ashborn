@@ -31,7 +31,7 @@ DENY = [
     "ASHBORN run --LIVE --YES-LIVE --text hi",
     "uvx ashborn run --live --yes-live --text hi",
     "~/.local/bin/ashborn run --live --yes-live --text hi",
-    "fr''eefall run --live --yes-live --text hi",
+    "as''hborn run --live --yes-live --text hi",
     "cd ~; ashborn run --live --yes-live --text hi",
     "true && ashborn run --live --no-confirm --text hi",
     "ashborn-client connect --mode drive --confirmations off",
