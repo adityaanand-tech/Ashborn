@@ -275,6 +275,11 @@ const PROVIDERS: &[ProviderPreset] = &[
         key_env: Some("GEMINI_API_KEY"),
     },
     ProviderPreset {
+        label: "Magnitude (Local, 127.0.0.1:10100)",
+        spec: "magnitude:auto",
+        key_env: None,
+    },
+    ProviderPreset {
         label: "Ollama (Local, no key)",
         spec: "ollama:llama3.2-vision",
         key_env: None,
@@ -946,6 +951,9 @@ fn start_brain(hwnd_raw: isize, shared: &Arc<Shared>, provider_idx: usize, api_k
         *guard = None;
     }
     let mut envs: Vec<(&str, &str)> = vec![("ASHBORN_PROVIDER", preset.spec)];
+    if preset.spec.starts_with("magnitude:") && std::env::var_os("ASHBORN_MAGNITUDE_BASE_URL").is_none() {
+        envs.push(("ASHBORN_MAGNITUDE_BASE_URL", "http://127.0.0.1:10100/inference/v1"));
+    }
     if let Some(var) = preset.key_env
         && !api_key.trim().is_empty()
     {

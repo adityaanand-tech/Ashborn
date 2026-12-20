@@ -346,7 +346,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
         httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
         httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
     ):
-        for vendor in ("ollama", "lmstudio", "vllm"):
+        for vendor in ("ollama", "lmstudio", "vllm", "magnitude"):
             try:
                 url = cfg.base_url(vendor)
             except ValueError as exc:
@@ -369,6 +369,7 @@ LOCAL_SERVERS = {
     "ollama": ("Ollama", "ollama serve"),
     "lmstudio": ("LM Studio", "start the server in LM Studio"),
     "vllm": ("vLLM", "vllm serve <model>"),
+    "magnitude": ("Magnitude", "start Magnitude at http://127.0.0.1:10100/inference/v1"),
 }
 
 

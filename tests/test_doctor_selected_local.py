@@ -14,7 +14,7 @@ ALL_OK = [
     ("Accessibility", "ok", ""),
     ("Microphone", "ok", ""),
 ]
-PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
+PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000, "magnitude": 10100}
 MODELS = {"object": "list", "data": [{"id": "m"}]}
 
 

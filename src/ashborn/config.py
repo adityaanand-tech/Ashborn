@@ -36,6 +36,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     # variable: a key meant for another OpenAI-compatible server never goes
     # to Ollama's address ([keys] ollama = "NAME" picks another variable).
     "ollama": ["OLLAMA_API_KEY"],
+    "magnitude": ["MAGNITUDE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
@@ -53,6 +54,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
+    "magnitude": "http://127.0.0.1:10100/inference/v1",
     "openai-compatible": "http://localhost:8000/v1",
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.

@@ -63,11 +63,39 @@ class OpenAICompatibleProvider:
         # DeepSeek and Vercel subclasses build their own and never send it.
         self.reasoning_effort = reasoning_effort.strip()
         self.model = model
-        self.name = f"{self.vendor}:{model}"
+        self.name = f"{self.vendor}:{model or 'auto'}"
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        self._model_resolved = bool(model) and model.strip().lower() not in {"auto", "default"}
+
+    async def _resolve_model(self) -> str:
+        """Discover the first loaded model from `{base_url}/models` when `model` is `auto` or blank."""
+        if self._model_resolved and self.model:
+            return self.model
+        import httpx
+
+        url = f"{self.base_url.rstrip('/')}/models"
+        try:
+            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+                resp = await client.get(url, headers=self.headers())
+                resp.raise_for_status()
+                body = resp.json()
+        except Exception as exc:
+            raise ProviderError(
+                f"{self.vendor}: could not reach {url} to auto-detect a loaded model ({type(exc).__name__}: {exc})"
+            ) from exc
+        data = body.get("data") if isinstance(body, dict) else None
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                    self.model = item["id"].strip()
+                    self.name = f"{self.vendor}:{self.model}"
+                    self.coordinate_space = model_space(self.model)
+                    self._model_resolved = True
+                    return self.model
+        raise ProviderError(f"{self.vendor}: no models reported by {url}")
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -93,6 +121,8 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        if not self._model_resolved:
+            await self._resolve_model()
         self.timing = StreamTiming()
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",

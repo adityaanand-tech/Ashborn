@@ -70,6 +70,7 @@ fn self_hosted(vendor: &str) -> Option<&'static str> {
         "ollama" => "Ollama",
         "lmstudio" => "LM Studio",
         "vllm" => "vLLM",
+        "magnitude" => "Magnitude",
         "nemotron" => "Nemotron",
         "openai-compatible" => "OpenAI-compatible",
         _ => return None,
