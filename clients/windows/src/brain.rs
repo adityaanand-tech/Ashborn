@@ -64,6 +64,11 @@ pub fn command_with_env(python: &Path, addr: SocketAddr, token: &str, extra_env:
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     cmd
 }
 
@@ -270,6 +275,43 @@ pub fn ensure_with_env(
     }
 }
 
+/// Pick the first free port in `[asked, asked + MORE_PORTS]` using `probe`.
+fn first_free_port(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> owner::Listener) -> Result<SocketAddr, String> {
+    let last = asked.port().saturating_add(owner::MORE_PORTS);
+    for port in asked.port()..=last {
+        let candidate = SocketAddr::new(asked.ip(), port);
+        if probe(candidate) == owner::Listener::Nothing {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Ports {} to {last} are all in use. Close the old Ashborn brain window and try again.",
+        asked.port()
+    ))
+}
+
+/// Start a dedicated bundled brain owned by this GUI process on the first
+/// free loopback port in `[asked, asked + MORE_PORTS]`.
+///
+/// Unlike [`ensure_with_env`], this never reuses an unowned Ashborn brain that
+/// may be orphaned on port 8765 (e.g. from an older `ashborn-brain.cmd` window
+/// holding a different `ASHBORN_OWNER_TOKEN` or stale provider/API key).
+/// Outside an install (no bundled Python), falls back to [`ensure_with_env`].
+pub fn start_owned(url: &str, exe: &Path, wait: Duration, extra_env: &[(&str, &str)]) -> Result<Ensured, String> {
+    let addr = ashborn_client_core::transport::loopback_addr(url)?;
+    let Some(python) = bundled_python(exe) else {
+        return ensure_with_env(url, exe, wait, owner::from_env(url), extra_env);
+    };
+    let target = first_free_port(addr, &|a| owner::listener(a, PROBE_WAIT))?;
+    let token = owner::random_hex()?;
+    let started = StartedBrain::start(command_with_env(&python, target, &token, extra_env), target, wait)?;
+    Ok(Ensured {
+        started: Some(started),
+        url: owner::url(target),
+        owner_token: Some(token),
+    })
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
     ensure_with_env(url, exe, wait, launcher, &[])
@@ -363,6 +405,18 @@ mod tests {
         let gone = "ws://127.0.0.1:1/v1/session";
         let ensured = ensure_with(gone, exe, START_WAIT, token).unwrap();
         assert!(ensured.started.is_none() && ensured.owner_token.is_none());
+    }
+
+    #[test]
+    fn first_free_port_skips_stale_ashborn_listener() {
+        let asked: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let chosen = first_free_port(asked, &|a| match a.port() {
+            8765 => owner::Listener::Ashborn,
+            8766 => owner::Listener::Other,
+            _ => owner::Listener::Nothing,
+        })
+        .unwrap();
+        assert_eq!(chosen.port(), 8767);
     }
 
     #[test]

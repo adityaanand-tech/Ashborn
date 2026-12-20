@@ -920,7 +920,7 @@ fn start_brain(hwnd_raw: isize, shared: &Arc<Shared>, provider_idx: usize, api_k
         envs.push((var, api_key.trim()));
     }
     let exe = std::env::current_exe().unwrap_or_default();
-    let mut ensured = brain::ensure_with_env(DEFAULT_BRAIN_URL, &exe, brain::START_WAIT, None, &envs)?;
+    let mut ensured = brain::start_owned(DEFAULT_BRAIN_URL, &exe, brain::START_WAIT, &envs)?;
     if let Some(b) = &ensured.started {
         for note in b.notes() {
             post(hwnd_raw, shared, UiUpdate::Log(format!("brain: {note}")));
