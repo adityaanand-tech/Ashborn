@@ -299,22 +299,86 @@ fn resolve_exe(app: &str) -> String {
     mapped.to_string()
 }
 
+fn is_allowed_browser_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe"
+    )
+}
+
+/// Block dangerous URI schemes, UNC network paths, control chars, and executable scripts
+/// so prompt-injected `open "..."` lines cannot launch arbitrary remote or scripted payloads.
+pub fn is_refused_open_target(raw: &str) -> Option<&'static str> {
+    let s = raw.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        return Some("empty target");
+    }
+    if s.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Some("control character in target");
+    }
+    if s.starts_with("\\\\") || s.starts_with("//") {
+        return Some("network UNC path is refused");
+    }
+    let lower = s.to_ascii_lowercase();
+    for scheme in [
+        "javascript:",
+        "vbscript:",
+        "jscript:",
+        "data:",
+        "file:",
+        "ms-msdt:",
+        "search-ms:",
+        "shell:",
+        "ms-officecmd:",
+        "reg:",
+        "ms-appinstaller:",
+        "ldap:",
+        "ftp:",
+    ] {
+        if lower.starts_with(scheme) {
+            return Some("unsafe URI scheme is refused");
+        }
+    }
+    for ext in [
+        ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr", ".pif", ".reg",
+        ".msi", ".msp",
+    ] {
+        if lower.ends_with(ext) {
+            return Some("script or installer file is refused");
+        }
+    }
+    None
+}
+
 /// Execute an `open "..."` command on Windows.
 pub fn open(raw: &str) -> Result<&'static str, String> {
+    if let Some(reason) = is_refused_open_target(raw) {
+        return Err(format!("refused to open \"{raw}\": {reason}"));
+    }
     match classify(raw) {
         OpenTarget::Url(url) => {
+            if let Some(reason) = is_refused_open_target(&url) {
+                return Err(format!("refused to open URL: {reason}"));
+            }
             shell_open(&url, None)?;
             Ok("url")
         }
         OpenTarget::UrlInApp { url, app } => {
-            let exe = resolve_exe(&app);
-            if shell_open(&exe, Some(&url)).is_ok() {
-                Ok("url-in-app")
-            } else {
-                // Fall back to default browser if the requested browser binary isn't installed.
-                shell_open(&url, None)?;
-                Ok("url")
+            if let Some(reason) = is_refused_open_target(&url) {
+                return Err(format!("refused to open URL: {reason}"));
             }
+            // Only pass a URL as a CLI argument to known web browsers.
+            if let Some(browser_exe) = known_app_exe(&app).filter(|e| is_allowed_browser_exe(e)) {
+                let exe = query_app_path(browser_exe)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| browser_exe.to_string());
+                if shell_open(&exe, Some(&url)).is_ok() {
+                    return Ok("url-in-app");
+                }
+            }
+            // Fall back to default browser if the requested browser binary isn't known/installed.
+            shell_open(&url, None)?;
+            Ok("url")
         }
         OpenTarget::Folder(rel) => {
             let home = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
@@ -369,5 +433,33 @@ mod tests {
         assert_eq!(classify("Brave"), OpenTarget::App("Brave".into()));
         assert_eq!(known_app_exe("edge"), Some("msedge.exe"));
         assert_eq!(known_app_exe("VS Code"), Some("code.exe"));
+    }
+
+    #[test]
+    fn refuses_unsafe_schemes_unc_paths_control_chars_and_scripts() {
+        for bad in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<h1>x</h1>",
+            "file:///C:/Windows/System32/cmd.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=foo",
+            "\\\\evil-server\\share\\payload.exe",
+            "C:\\temp\\run.ps1",
+            "C:\\temp\\drop.bat",
+            "evil.hta",
+            "notepad\r\ncalc",
+        ] {
+            assert!(is_refused_open_target(bad).is_some(), "expected refusal for {bad:?}");
+        }
+        for ok in [
+            "https://www.youtube.com",
+            "youtube in brave",
+            "notepad",
+            "Downloads",
+            "VS Code",
+        ] {
+            assert!(is_refused_open_target(ok).is_none(), "expected allow for {ok:?}");
+        }
     }
 }

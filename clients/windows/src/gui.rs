@@ -72,6 +72,7 @@ const ID_HISTORY: i32 = 134;
 const ID_NOTES: i32 = 135;
 const ID_DOCTOR: i32 = 136;
 const ID_UPDATE: i32 = 137;
+const ID_CAPTIONS: i32 = 138;
 const ID_QUIT: i32 = 140;
 
 const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -358,6 +359,7 @@ struct Shared {
     muted: AtomicBool,
     auto_stop_mic: AtomicBool,
     confirmations: AtomicBool,
+    live_captions: AtomicBool,
     launch_at_login: AtomicBool,
     mode_idx: AtomicUsize,
     hotkey_idx: AtomicUsize,
@@ -388,6 +390,7 @@ struct Controls {
     mute_chk: HWND,
     autostop_chk: HWND,
     confirm_chk: HWND,
+    captions_chk: HWND,
     login_chk: HWND,
     hotkey_cb: HWND,
     stop_btn: HWND,
@@ -606,6 +609,8 @@ fn save_ui_settings(c: &Controls) {
         == BST_CHECKED_VAL as isize;
     let confirmations = unsafe { SendMessageW(c.confirm_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
         == BST_CHECKED_VAL as isize;
+    let live_captions = unsafe { SendMessageW(c.captions_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
+        == BST_CHECKED_VAL as isize;
     let login = unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
         == BST_CHECKED_VAL as isize;
     let hotkey_idx = (unsafe { SendMessageW(c.hotkey_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
@@ -614,6 +619,8 @@ fn save_ui_settings(c: &Controls) {
     c.shared.muted.store(muted, Ordering::Relaxed);
     c.shared.auto_stop_mic.store(auto_stop, Ordering::Relaxed);
     c.shared.confirmations.store(confirmations, Ordering::Relaxed);
+    c.shared.live_captions.store(live_captions, Ordering::Relaxed);
+    win::captions::set_enabled(live_captions);
     c.shared.launch_at_login.store(login, Ordering::Relaxed);
     c.shared.hotkey_idx.store(hotkey_idx, Ordering::Relaxed);
     if let Ok(pg) = c.shared.player.lock()
@@ -635,6 +642,7 @@ fn save_ui_settings(c: &Controls) {
         s.muted = muted;
         s.auto_stop_mic = auto_stop;
         s.confirmations = confirmations;
+        s.live_captions = live_captions;
         s.launch_at_login = login;
         s.hotkey_idx = hotkey_idx;
         s.drive_consented = c.shared.drive_consented.load(Ordering::Relaxed);
@@ -805,7 +813,7 @@ fn on_notes(c: &Controls) {
             append_log(c.log_edit, &format!("note saved for {key}"));
         }
     } else {
-        let body = if existing.is_empty() {
+        let mut body = if existing.is_empty() {
             format!(
                 "No note saved for \"{key}\" yet.\n\nType a note in the Ashborn input box and click Notes again to save it."
             )
@@ -814,6 +822,13 @@ fn on_notes(c: &Controls) {
                 "Saved note for \"{key}\":\n\n{existing}\n\nType new text in the input box and click Notes to replace it."
             )
         };
+        let dictations = win::captions::load_dictations(6);
+        if !dictations.is_empty() {
+            body.push_str("\n\nSaved \"write here\" dictations:\n");
+            for (i, d) in dictations.iter().enumerate() {
+                body.push_str(&format!("{}. [{}] {}\n", i + 1, d.app, d.text));
+            }
+        }
         msg_box_info(c.hwnd, "Ashborn App Notes", &body, false);
     }
 }
@@ -1387,6 +1402,10 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         &shared,
         UiUpdate::Status(StatusTone::Busy, if is_live { "Live" } else { "Working" }.into()),
     );
+    win::hud::show(
+        if is_live { "Live voice session" } else { &req.task },
+        Some(hwnd_raw),
+    );
     let log_shared = Arc::clone(&shared);
     let handlers = DesktopHandlers {
         voice_out: Some(voice_out),
@@ -1396,11 +1415,35 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         confirmations: Some(shared.confirmations.load(Ordering::Relaxed)),
     };
     let on_line = |line: String| {
+        let cc_on = log_shared.live_captions.load(Ordering::Relaxed);
+        if let Some(rest) = line.strip_prefix("transcript:") {
+            // Format from runner: `transcript:<role>:<final|partial>: <text>`
+            if let Some((meta, text)) = rest.split_once(": ") {
+                let is_user = meta.starts_with("user:");
+                let is_final = meta.ends_with(":final");
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    win::captions::show(if is_user { "You" } else { "Ashborn" }, clean, cc_on);
+                    if is_user && is_final
+                        && let Some(dictated) = win::captions::parse_dictation_command(clean)
+                    {
+                        win::captions::save_dictation(&dictated, &req.app);
+                    }
+                }
+            }
+            return;
+        }
         if let Some(say) = line.strip_prefix("say: ") {
             let text = say.trim();
             if !text.is_empty() {
+                win::hud::show(text, Some(hwnd_raw));
+                win::captions::show("Ashborn", text, cc_on);
                 post(hwnd_raw, &log_shared, UiUpdate::Answer(text.to_string()));
             }
+        } else if line.contains(" ok=false ") {
+            win::hud::show("Action blocked or retrying…", Some(hwnd_raw));
+        } else if line.starts_with("c_") && line.contains(" ok=true") {
+            win::hud::show("Done — watching screen…", Some(hwnd_raw));
         }
         post(hwnd_raw, &log_shared, UiUpdate::Log(line));
     };
@@ -1497,16 +1540,26 @@ fn on_run(c: &Controls) {
     if c.shared.running.load(Ordering::Relaxed) {
         return;
     }
-    let task = get_text(c.task).trim().to_string();
-    if task.is_empty() {
+    let raw_task = get_text(c.task).trim().to_string();
+    if raw_task.is_empty() {
         msg_box_info(c.hwnd, "Ashborn", "Ask Ashborn to do something first.", false);
         unsafe {
             let _ = SetFocus(Some(c.task));
         }
         return;
     }
-    let mode = prompt_drive_if_dry_run(c);
     let app = get_text(c.app_edit).trim().to_string();
+    let cc_on = c.shared.live_captions.load(Ordering::Relaxed);
+    let task = if let Some(dictated) = win::captions::parse_dictation_command(&raw_task) {
+        win::captions::save_dictation(&dictated, &app);
+        win::captions::show("Saved & typing", &dictated, cc_on);
+        append_log(c.log_edit, &format!("saved dictation: {dictated}"));
+        format!("Type this exact text into the currently focused field (do not press Enter): {dictated}")
+    } else {
+        win::captions::show("You", &raw_task, cc_on);
+        raw_task
+    };
+    let mode = prompt_drive_if_dry_run(c);
     if mode == Mode::Background && app.is_empty() {
         if !c.shared.settings_open.swap(true, Ordering::Relaxed) {
             toggle_settings_controls(c, true);
@@ -1667,6 +1720,8 @@ fn on_mic(c: &Controls) {
                     post(hwnd_raw, &shared, UiUpdate::Status(StatusTone::Ready, "Ready".into()));
                 }
                 Ok(text) => {
+                    let cc_on = shared.live_captions.load(Ordering::Relaxed);
+                    win::captions::show("You", &text, cc_on);
                     post(hwnd_raw, &shared, UiUpdate::Log(format!("mic: {text}")));
                     post(hwnd_raw, &shared, UiUpdate::Transcribed(text));
                 }
@@ -1840,6 +1895,7 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
             c.mute_chk,
             c.autostop_chk,
             c.confirm_chk,
+            c.captions_chk,
             c.login_chk,
             c.hotkey_cb,
         ] {
@@ -1924,7 +1980,8 @@ fn layout(c: &Controls, w: i32, h: i32) {
             let _ = MoveWindow(c.hotkey_cb, pad + inner_w - hk_w - s(10), row3, hk_w, s(160), true);
 
             let row4 = sy + s(112);
-            let _ = MoveWindow(c.confirm_chk, pad + s(10), row4 + s(2), s(210), s(22), true);
+            let _ = MoveWindow(c.confirm_chk, pad + s(10), row4 + s(2), s(185), s(22), true);
+            let _ = MoveWindow(c.captions_chk, pad + s(202), row4 + s(2), s(130), s(22), true);
         }
 
         let act_top = s(198) + if settings_open { settings_h + s(10) } else { 0 };
@@ -2950,7 +3007,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             let _ = SetWindowPos(c.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                         }
                     }
-                    ID_MUTE | ID_AUTOSTOP | ID_CONFIRMATIONS => save_ui_settings(c),
+                    ID_MUTE | ID_AUTOSTOP | ID_CONFIRMATIONS | ID_CAPTIONS => save_ui_settings(c),
                     ID_LOGIN => {
                         let checked =
                             unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
@@ -2996,6 +3053,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 for item in items {
                     match item {
                         UiUpdate::Status(tone, s) => {
+                            if c.shared.running.load(Ordering::Relaxed)
+                                && matches!(tone, StatusTone::Busy | StatusTone::Connecting)
+                            {
+                                win::hud::show(&s, None);
+                            }
                             if let Ok(mut st) = c.shared.status.lock() {
                                 *st = (tone, s);
                             }
@@ -3032,6 +3094,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             duration_s,
                         } => {
                             c.shared.running.store(false, Ordering::Relaxed);
+                            win::hud::hide();
                             if let Ok(mut s) = c.shared.settings.lock() {
                                 s.push_recent(title.clone(), landed, duration_s);
                                 s.drive_consented = c.shared.drive_consented.load(Ordering::Relaxed);
@@ -3545,6 +3608,16 @@ fn run_inner() -> Result<(), String> {
         font_caption,
     )
     .map_err(c_err)?;
+    let captions_chk = child(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Live captions",
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+        ID_CAPTIONS,
+        font_caption,
+    )
+    .map_err(c_err)?;
     let login_chk = child(
         hwnd,
         instance,
@@ -3580,6 +3653,7 @@ fn run_inner() -> Result<(), String> {
     let init_muted = saved.muted;
     let init_autostop = saved.auto_stop_mic;
     let init_confirmations = saved.confirmations;
+    let init_captions = saved.live_captions;
     let init_login = saved.launch_at_login;
     unsafe {
         SendMessageW(hotkey_cb, CB_SETCURSEL, Some(WPARAM(init_hotkey)), Some(LPARAM(0)));
@@ -3597,6 +3671,14 @@ fn run_inner() -> Result<(), String> {
         if init_confirmations {
             SendMessageW(
                 confirm_chk,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED_VAL)),
+                Some(LPARAM(0)),
+            );
+        }
+        if init_captions {
+            SendMessageW(
+                captions_chk,
                 BM_SETCHECK,
                 Some(WPARAM(BST_CHECKED_VAL)),
                 Some(LPARAM(0)),
@@ -3742,6 +3824,7 @@ fn run_inner() -> Result<(), String> {
         muted: AtomicBool::new(init_muted),
         auto_stop_mic: AtomicBool::new(init_autostop),
         confirmations: AtomicBool::new(init_confirmations),
+        live_captions: AtomicBool::new(init_captions),
         launch_at_login: AtomicBool::new(init_login),
         mode_idx: AtomicUsize::new(init_mode),
         hotkey_idx: AtomicUsize::new(init_hotkey),
@@ -3772,6 +3855,7 @@ fn run_inner() -> Result<(), String> {
         mute_chk,
         autostop_chk,
         confirm_chk,
+        captions_chk,
         login_chk,
         hotkey_cb,
         stop_btn,

@@ -20,10 +20,81 @@ use crate::frame::{self, Bgra};
 pub const MAX_OCR_LINES: usize = 80;
 /// Run OCR fallback when UIA yields at most this many actionable leaf nodes.
 pub const SPARSE_UIA_THRESHOLD: usize = 2;
+/// Also run OCR fallback when a window looks like chrome + canvas/PDF:
+/// few interactive controls inside a small total tree.
+pub const SPARSE_INTERACTIVE_THRESHOLD: usize = 6;
+pub const SPARSE_TREE_CAP: usize = 24;
 
 /// Pure decision helper: run OCR fallback only when UIA grounding is sparse.
 pub fn should_run_ocr_fallback(uia_count: usize) -> bool {
     uia_count <= SPARSE_UIA_THRESHOLD
+}
+
+fn count_tree_nodes(nodes: &[AxNode]) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut interactive = 0usize;
+    for n in nodes {
+        total += 1;
+        if matches!(
+            n.role.as_str(),
+            "button"
+                | "field"
+                | "combobox"
+                | "link"
+                | "menuitem"
+                | "tab"
+                | "checkbox"
+                | "radio"
+                | "cell"
+                | "row"
+                | "slider"
+                | "AXSearchField"
+        ) {
+            interactive += 1;
+        }
+        let (ct, ci) = count_tree_nodes(&n.children);
+        total += ct;
+        interactive += ci;
+    }
+    (total, interactive)
+}
+
+/// Smarter sparse-tree heuristic: triggers OCR for nearly empty trees (`<= 2`)
+/// and for Electron/PDF/canvas windows that expose only a few titlebar/chrome controls.
+pub fn should_run_ocr_for_tree(nodes: &[AxNode]) -> bool {
+    let (total, interactive) = count_tree_nodes(nodes);
+    total <= SPARSE_UIA_THRESHOLD || (total <= SPARSE_TREE_CAP && interactive <= SPARSE_INTERACTIVE_THRESHOLD)
+}
+
+fn collect_existing_titles(nodes: &[AxNode], out: &mut Vec<(String, i64, i64)>) {
+    for n in nodes {
+        if let Some(t) = n.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let cx = n.rect[0] + n.rect[2] / 2;
+            let cy = n.rect[1] + n.rect[3] / 2;
+            out.push((t.to_ascii_lowercase(), cx, cy));
+        }
+        collect_existing_titles(&n.children, out);
+    }
+}
+
+/// Drop OCR nodes that duplicate an existing UIA node's text at nearly the same position.
+pub fn dedup_ocr_nodes(existing: &[AxNode], ocr_nodes: Vec<AxNode>) -> Vec<AxNode> {
+    let mut seen = Vec::new();
+    collect_existing_titles(existing, &mut seen);
+    ocr_nodes
+        .into_iter()
+        .filter(|n| {
+            let Some(t) = n.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let lower = t.to_ascii_lowercase();
+            let cx = n.rect[0] + n.rect[2] / 2;
+            let cy = n.rect[1] + n.rect[3] / 2;
+            !seen
+                .iter()
+                .any(|(et, ex, ey)| et == &lower && (ex - cx).abs() <= 24 && (ey - cy).abs() <= 24)
+        })
+        .collect()
 }
 
 /// Pure helper mapping one recognized OCR line and its bounding box into an `AxNode`
@@ -250,5 +321,43 @@ mod tests {
         assert_eq!(node.label.as_deref(), Some("ocr"));
         assert_eq!(node.rect, [200, 100, 160, 40]);
         assert!(ocr_line_to_node("   ", [0.0, 0.0, 10.0, 10.0], [100, 100], [100, 100], None).is_none());
+    }
+
+    #[test]
+    fn sparse_tree_heuristic_catches_chrome_plus_canvas_and_dedups_overlap() {
+        let make = |role: &str, title: &str, rect: [i64; 4]| AxNode {
+            role: role.into(),
+            title: Some(title.into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            enabled: true,
+            secure: false,
+            owner: None,
+            rect,
+            dialog: false,
+            children: Vec::new(),
+        };
+        // Window with only 3 chrome buttons + 1 pane still triggers OCR.
+        let chrome = vec![
+            make("button", "Minimize", [10, 0, 20, 20]),
+            make("button", "Maximize", [35, 0, 20, 20]),
+            make("button", "Close", [60, 0, 20, 20]),
+            make("group", "Canvas", [0, 30, 800, 600]),
+        ];
+        assert!(should_run_ocr_for_tree(&chrome));
+
+        // Rich UIA tree with 8 interactive buttons skips OCR.
+        let rich: Vec<AxNode> = (0..8).map(|i| make("button", &format!("B{i}"), [i * 40, 0, 30, 20])).collect();
+        assert!(!should_run_ocr_for_tree(&rich));
+
+        let ocr = vec![
+            make("text", "Close", [62, 2, 18, 18]),     // overlaps existing UIA node
+            make("text", "Submit", [400, 300, 60, 24]), // new content
+        ];
+        let filtered = dedup_ocr_nodes(&chrome, ocr);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title.as_deref(), Some("Submit"));
     }
 }

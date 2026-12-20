@@ -287,6 +287,7 @@ class Resolver:
         *,
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
+        cdp=None,
     ):
         self.ax_query = ax_query
         self.elements = elements
@@ -295,7 +296,40 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.cdp = cdp
+        self.stats = {"ax": 0, "ax_choice": 0, "cdp": 0, "grounder": 0, "cache": 0, "miss": 0}
+        # Short-lived layout-aware cache for vision grounder hits:
+        # (normalized_target, width, height) -> (x, y, frame_seq, monotonic_t, via)
+        self._target_cache: dict[tuple[str, int, int], tuple[int, int, int, float, str]] = {}
+        self._cache_ttl_s = 6.0
+        self._cache_last_changed_seq = 0
+
+    def invalidate_cache(self) -> None:
+        self._target_cache.clear()
+
+    def _cache_key(self, target: str, frame: Frame) -> tuple[str, int, int]:
+        return (" ".join(words(target)), frame.width, frame.height)
+
+    def _cache_lookup(self, target: str, frame: Frame) -> tuple[int, int, str] | None:
+        if frame.seq > self._cache_last_changed_seq and getattr(frame, "changed", True):
+            # A newer frame with visual changes invalidates cached coordinates.
+            if self._cache_last_changed_seq > 0:
+                self._target_cache.clear()
+            self._cache_last_changed_seq = frame.seq
+        key = self._cache_key(target, frame)
+        entry = self._target_cache.get(key)
+        if not entry:
+            return None
+        x, y, seq, ts, via = entry
+        if (time.monotonic() - ts) > self._cache_ttl_s or seq < self._cache_last_changed_seq:
+            self._target_cache.pop(key, None)
+            return None
+        return x, y, via
+
+    def _cache_store(self, target: str, frame: Frame, x: int, y: int, via: str) -> None:
+        if len(self._target_cache) >= 32:
+            self._target_cache.pop(next(iter(self._target_cache)))
+        self._target_cache[self._cache_key(target, frame)] = (x, y, frame.seq, time.monotonic(), via)
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
@@ -396,7 +430,24 @@ class Resolver:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
+        # Optional loopback Chrome/Brave/Edge DOM fast-path (zero overhead when no CDP port is listening).
+        if self.cdp is not None and frame is not None:
+            try:
+                dom = await self.cdp.dom_elements(frame.width, frame.height)
+            except Exception:
+                dom = []
+            if dom:
+                m = match_ax(target, dom)
+                if m:
+                    c, s = m
+                    self.stats["cdp"] = self.stats.get("cdp", 0) + 1
+                    return self._found(c, "cdp", t0, s)
         if self.grounder is not None and frame is not None:
+            cached = self._cache_lookup(target, frame)
+            if cached is not None:
+                cx, cy, via = cached
+                self.stats["cache"] += 1
+                return Found(cx, cy, target, f"{via}+cache", (time.perf_counter() - t0) * 1000, 0.8)
             pt = None
             use_fallback_only = getattr(self, "_vision_fallback_active", False)
             if not use_fallback_only:
@@ -440,6 +491,7 @@ class Resolver:
                     if getattr(self, "_vision_fallback_active", False)
                     else f"grounder:{self.grounder.name}"
                 )
+                self._cache_store(target, frame, pt[0], pt[1], via)
                 return Found(pt[0], pt[1], target, via, (time.perf_counter() - t0) * 1000, 0.7)
         self.stats["miss"] += 1
         return None

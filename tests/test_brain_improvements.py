@@ -167,3 +167,34 @@ def test_load_config_auto_wires_decider_to_gemini_when_only_gemini_key_is_set(mo
     local_cfg.write_text('provider = "fake:demo"\n', encoding="utf-8")
     assert load_config(local_cfg).decider == "local"
 
+
+def test_resolver_caches_grounder_hits_until_frame_changes():
+    from ashborn.live.resolve import Resolver
+
+    class _CountingGrounder:
+        spec = "gemini:gemini-3.5-flash-lite"
+        name = spec
+
+        def __init__(self):
+            self.calls = 0
+
+        async def locate(self, target, frame):
+            self.calls += 1
+            return (400, 250)
+
+    g = _CountingGrounder()
+    cur = {"frame": Frame(jpeg=b"f1", width=1280, height=720, t=0.0, seq=1, changed=False)}
+    r = Resolver(ax_query=None, grounder=g, frame=lambda: cur["frame"])
+
+    f1 = asyncio.run(r.find("Search button"))
+    f2 = asyncio.run(r.find("Search button"))
+    assert (f1.x, f1.y) == (400, 250) and (f2.x, f2.y) == (400, 250)
+    assert g.calls == 1
+    assert r.stats["cache"] == 1
+
+    # A new changed frame invalidates the cache so we re-ground cleanly.
+    cur["frame"] = Frame(jpeg=b"f2", width=1280, height=720, t=0.5, seq=2, changed=True)
+    f3 = asyncio.run(r.find("Search button"))
+    assert (f3.x, f3.y) == (400, 250)
+    assert g.calls == 2
+

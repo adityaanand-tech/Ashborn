@@ -362,6 +362,14 @@ pub fn run_live_session(
             break Ok(());
         }
         match c.pump(Duration::from_millis(40)) {
+            Ok(Some(BrainEvent::LiveTranscript {
+                ref role,
+                ref text,
+                is_final,
+            })) => {
+                let kind = if is_final { "final" } else { "partial" };
+                output(format!("transcript:{role}:{kind}: {text}"));
+            }
             Ok(Some(BrainEvent::Other(ref kind)))
                 if matches!(kind.as_str(), "live.state" | "live.transcript" | "live.activity") =>
             {

@@ -689,7 +689,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::LiveTranscript { .. } | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

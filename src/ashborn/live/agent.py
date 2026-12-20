@@ -57,7 +57,8 @@ Execution strategy (speed + accuracy):
 2. To fill a field reliably: click @"the field", wait 150, type "exact text", then press enter if submitting.
 3. For tasks needing 4+ screen changes (research, writing/editing documents, complex web flows, troubleshooting), call task(op="delegate", text="<exact goal>") right away.
 4. If an act line fails once, wait briefly or retry with a clearer @"target" description or keyboard shortcut; after 2 failures, delegate to task("delegate", ...) or tell the user clearly what blocked it.
-5. Spelled letters ("J E V") mean that exact word. If the user corrects you, follow the correction immediately."""
+5. When the user says "write here ...", "type here ...", "dictate ...", or "write down ...", immediately call act(lines=['type "<exact text>"']) into the currently focused field without pressing enter unless they ask to send/submit.
+6. Spelled letters ("J E V") mean that exact word. If the user corrects you, follow the correction immediately."""
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client

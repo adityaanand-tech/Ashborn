@@ -1497,10 +1497,16 @@ class Session:
                         grounder = ProviderGrounder(cfg.grounder, cfg)
                     except Exception:
                         grounder = None
+                from ..browser_cdp import CdpBridge
+
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                # Never expose browser DOM across a Private-mode app boundary.
+                cdp = CdpBridge() if (not self.local and not self.target_app) else None
+                resolver = Resolver(
+                    ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring, cdp=cdp
+                )
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break

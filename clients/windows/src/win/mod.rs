@@ -2,9 +2,11 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 pub mod ax;
+pub mod captions;
 pub mod capture;
 pub mod confirm;
 pub mod diag;
+pub mod hud;
 pub mod icon;
 pub mod input;
 pub mod jpeg;
