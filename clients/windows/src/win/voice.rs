@@ -559,14 +559,145 @@ pub fn pick_stt_spec(
     None
 }
 
-/// Transcribe a WAV file via bundled Python (`ashborn.cli transcribe`), falling back to a
-/// local `.venv\Scripts\python.exe` or `python` on PATH.
+/// Built-in offline Windows speech recognition spec (zero API key, zero downloads).
+pub const WINDOWS_SPEECH_SPEC: &str = "windows-speech";
+
+/// Resolve the active speech-to-text backend, honoring an explicit user choice
+/// from Settings → Voice (`pref`) first, then falling back to active keys,
+/// `ASHBORN_STT`, a ready local ONNX/`whisper-local` backend (`local_auto`),
+/// or built-in Windows offline speech on local models.
+pub fn pick_stt_spec_with_pref_and_local(
+    pref: &str,
+    provider_spec: &str,
+    api_key: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    local_auto: Option<&str>,
+) -> Option<(String, Option<(&'static str, String)>)> {
+    let trimmed_pref = pref.trim();
+    let trimmed_key = api_key.trim();
+    if !trimmed_pref.is_empty() {
+        if trimmed_pref == WINDOWS_SPEECH_SPEC
+            || trimmed_pref.starts_with("whisper-local")
+            || trimmed_pref.starts_with("parakeet:")
+            || trimmed_pref.starts_with("whisper:")
+            || trimmed_pref.starts_with("canary:")
+            || trimmed_pref.starts_with("fake:")
+        {
+            return Some((trimmed_pref.to_string(), None));
+        }
+        if trimmed_pref.starts_with("gemini:") {
+            let key = if provider_spec.starts_with("gemini") && !trimmed_key.is_empty() {
+                Some(trimmed_key.to_string())
+            } else {
+                env_lookup("GEMINI_API_KEY").filter(|s| !s.trim().is_empty())
+            };
+            return key.map(|v| (trimmed_pref.to_string(), Some(("GEMINI_API_KEY", v.trim().to_string()))));
+        }
+        if trimmed_pref.starts_with("openai:") {
+            let key = if provider_spec.starts_with("openai") && !trimmed_key.is_empty() {
+                Some(trimmed_key.to_string())
+            } else {
+                env_lookup("OPENAI_API_KEY").filter(|s| !s.trim().is_empty())
+            };
+            return key.map(|v| (trimmed_pref.to_string(), Some(("OPENAI_API_KEY", v.trim().to_string()))));
+        }
+        if trimmed_pref.starts_with("groq:") {
+            return env_lookup("GROQ_API_KEY")
+                .filter(|s| !s.trim().is_empty())
+                .map(|v| (trimmed_pref.to_string(), Some(("GROQ_API_KEY", v.trim().to_string()))));
+        }
+        if trimmed_pref.starts_with("deepseek:") {
+            return env_lookup("DEEPSEEK_API_KEY")
+                .filter(|s| !s.trim().is_empty())
+                .map(|v| {
+                    (
+                        trimmed_pref.to_string(),
+                        Some(("DEEPSEEK_API_KEY", v.trim().to_string())),
+                    )
+                });
+        }
+        return Some((trimmed_pref.to_string(), None));
+    }
+    pick_stt_spec(provider_spec, api_key, env_lookup).or_else(|| {
+        // Local models (Magnitude, Ollama, LM Studio, vLLM) prefer a ready
+        // on-device ONNX model (whisper:small / parakeet:v3) or running
+        // whisper-local server, then fall back to built-in Windows Speech.
+        let is_local = provider_spec.starts_with("magnitude:")
+            || provider_spec.starts_with("ollama:")
+            || provider_spec.starts_with("lmstudio:")
+            || provider_spec.starts_with("vllm:")
+            || provider_spec.starts_with("openai-compatible:");
+        if !is_local {
+            return None;
+        }
+        if let Some(auto) = local_auto.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((auto.to_string(), None));
+        }
+        Some((WINDOWS_SPEECH_SPEC.to_string(), None))
+    })
+}
+
+/// Resolve the active STT backend using live local ONNX / `whisper-local` detection.
+pub fn pick_stt_spec_with_pref(
+    pref: &str,
+    provider_spec: &str,
+    api_key: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, Option<(&'static str, String)>)> {
+    let local_auto = if cfg!(test) {
+        None
+    } else {
+        super::setup::detect_local_stt_spec()
+    };
+    pick_stt_spec_with_pref_and_local(pref, provider_spec, api_key, env_lookup, local_auto)
+}
+
+/// Transcribe a WAV file offline using Windows' built-in `System.Speech` engine.
+/// Passes the WAV path strictly via `ASHBORN_WAV_PATH` env var (no shell interpolation).
+pub fn transcribe_windows_speech(wav_path: &Path) -> Result<String, String> {
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Speech
+$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$rec.SetInputToWaveFile($env:ASHBORN_WAV_PATH)
+$parts = New-Object System.Collections.Generic.List[string]
+while ($true) {
+    $res = $rec.Recognize()
+    if ($null -eq $res) { break }
+    if ($res.Text) { $parts.Add($res.Text) }
+}
+$rec.Dispose()
+Write-Output ($parts -join ' ')
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd.env("ASHBORN_WAV_PATH", wav_path);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to start Windows Speech: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Windows Speech unavailable. Install a Windows Speech language pack, or pick Whisper Local / Parakeet v3 / Gemini STT in Settings > Voice.".into()
+        } else {
+            format!("Windows Speech failed (pick Whisper Local / Parakeet v3 / Gemini STT in Settings > Voice): {err}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Transcribe a WAV file via Windows offline speech or bundled Python (`ashborn.cli transcribe`).
 pub fn transcribe_wav(
     exe: &Path,
     wav_path: &Path,
     stt_spec: &str,
     env_kv: Option<(&str, &str)>,
 ) -> Result<String, String> {
+    if stt_spec.trim() == WINDOWS_SPEECH_SPEC {
+        return transcribe_windows_speech(wav_path);
+    }
     let bundled = brain::bundled_python(exe);
     let dev_venv = std::env::current_dir()
         .ok()
@@ -1081,5 +1212,51 @@ mod tests {
         let tail = i16::from_le_bytes([pcm[198], pcm[199]]);
         assert_eq!(head, 10_000);
         assert!(tail.abs() < 1_000);
+    }
+
+    #[test]
+    fn pick_stt_spec_with_pref_supports_local_models_and_overrides() {
+        let none = |_: &str| None;
+        // Auto on local Magnitude with no cloud keys picks built-in Windows offline speech.
+        assert_eq!(
+            pick_stt_spec_with_pref("", "magnitude:auto", "", &none),
+            Some((WINDOWS_SPEECH_SPEC.into(), None))
+        );
+        assert_eq!(
+            pick_stt_spec_with_pref("", "ollama:qwen3-vl", "", &none),
+            Some((WINDOWS_SPEECH_SPEC.into(), None))
+        );
+        // Explicit local choices always work keyless.
+        assert_eq!(
+            pick_stt_spec_with_pref("whisper-local", "magnitude:auto", "", &none),
+            Some(("whisper-local".into(), None))
+        );
+        assert_eq!(
+            pick_stt_spec_with_pref("parakeet:v3", "magnitude:auto", "", &none),
+            Some(("parakeet:v3".into(), None))
+        );
+        // Explicit cloud STT picks its saved env key cleanly.
+        let with_gem = |k: &str| (k == "GEMINI_API_KEY").then(|| "gm-123".to_string());
+        assert_eq!(
+            pick_stt_spec_with_pref("gemini:gemini-3.5-flash-lite", "magnitude:auto", "", &with_gem),
+            Some((
+                "gemini:gemini-3.5-flash-lite".into(),
+                Some(("GEMINI_API_KEY", "gm-123".into()))
+            ))
+        );
+        // Auto on local models prefers a ready ONNX model or whisper-local over Windows Speech.
+        assert_eq!(
+            pick_stt_spec_with_pref_and_local("", "magnitude:auto", "", &none, Some("whisper:small")),
+            Some(("whisper:small".into(), None))
+        );
+        assert_eq!(
+            pick_stt_spec_with_pref_and_local("", "magnitude:auto", "", &none, Some("whisper-local")),
+            Some(("whisper-local".into(), None))
+        );
+        // Explicit cloud STT with missing key reports None clearly.
+        assert_eq!(
+            pick_stt_spec_with_pref("openai:gpt-4o-mini-transcribe", "magnitude:auto", "", &none),
+            None
+        );
     }
 }

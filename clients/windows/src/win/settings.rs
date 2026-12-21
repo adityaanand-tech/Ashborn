@@ -128,6 +128,7 @@ pub struct RecentTask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub provider_spec: String,
+    pub stt_spec: String,
     pub mode_idx: usize,
     pub app: String,
     pub always_on_top: bool,
@@ -148,6 +149,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             provider_spec: String::new(),
+            stt_spec: String::new(),
             mode_idx: 0,
             app: String::new(),
             always_on_top: true,
@@ -319,6 +321,7 @@ pub fn save_to(path: &Path, s: &Settings) -> Result<(), String> {
     }
     let mut out = String::from("{\n");
     out.push_str(&format!("  \"provider_spec\": {},\n", json_str(&s.provider_spec)));
+    out.push_str(&format!("  \"stt_spec\": {},\n", json_str(&s.stt_spec)));
     out.push_str(&format!("  \"mode_idx\": {},\n", s.mode_idx.min(3)));
     out.push_str(&format!("  \"app\": {},\n", json_str(&s.app)));
     out.push_str(&format!("  \"always_on_top\": {},\n", s.always_on_top));
@@ -405,6 +408,7 @@ pub fn load_from(path: &Path) -> Result<Settings, String> {
         p.expect_char(':')?;
         match key.as_str() {
             "provider_spec" => s.provider_spec = p.parse_string()?,
+            "stt_spec" => s.stt_spec = p.parse_string()?,
             "mode_idx" => s.mode_idx = (p.parse_u64()? as usize).min(3),
             "app" => s.app = p.parse_string()?,
             "always_on_top" => s.always_on_top = p.parse_bool()?,
@@ -781,6 +785,7 @@ mod tests {
 
         let mut s = Settings {
             provider_spec: "openai:gpt-6-luna".into(),
+            stt_spec: "windows-speech".into(),
             mode_idx: 2,
             app: "notepad".into(),
             always_on_top: false,
@@ -808,6 +813,7 @@ mod tests {
 
         let loaded = load_from(&path).unwrap();
         assert_eq!(loaded.provider_spec, s.provider_spec);
+        assert_eq!(loaded.stt_spec, "windows-speech");
         assert_eq!(loaded.mode_idx, 2);
         assert_eq!(loaded.app, "notepad");
         assert!(!loaded.always_on_top);

@@ -16,6 +16,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod probe;
 pub mod settings;
+pub mod setup;
 pub mod update;
 pub mod voice;
 

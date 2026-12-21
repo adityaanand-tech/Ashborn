@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.3.14",
+  [string] $Version = "0.3.15",
   [string] $WixVersion = "5.0.2"
 )
 
@@ -336,6 +336,9 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
+# On-device ONNX speech-to-text runtime (local-stt extra).
+& $Python -I -B -c "import numpy, onnxruntime, onnx_asr; print('local-stt ok')"
+if ($LASTEXITCODE -ne 0) { throw "local-stt runtime does not import" }
 # The launchers: ashborn.cmd (the Start menu entry) starts the brain through
 # ashborn-brain.cmd and asks for tasks; bin\ashborn-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no

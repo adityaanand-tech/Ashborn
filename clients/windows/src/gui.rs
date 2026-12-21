@@ -73,6 +73,7 @@ const ID_NOTES: i32 = 135;
 const ID_DOCTOR: i32 = 136;
 const ID_UPDATE: i32 = 137;
 const ID_CAPTIONS: i32 = 138;
+const ID_STT: i32 = 139;
 const ID_QUIT: i32 = 140;
 
 const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -291,6 +292,42 @@ const PROVIDERS: &[ProviderPreset] = &[
     },
 ];
 
+struct SttPreset {
+    label: &'static str,
+    spec: &'static str,
+}
+
+const STT_PRESETS: &[SttPreset] = &[
+    SttPreset {
+        label: "Auto (key or Windows Offline)",
+        spec: "",
+    },
+    SttPreset {
+        label: "Windows Offline (built-in, no key)",
+        spec: "windows-speech",
+    },
+    SttPreset {
+        label: "Whisper Local (127.0.0.1:8178)",
+        spec: "whisper-local",
+    },
+    SttPreset {
+        label: "Parakeet v3 (on-device ONNX)",
+        spec: "parakeet:v3",
+    },
+    SttPreset {
+        label: "Whisper Small (on-device ONNX)",
+        spec: "whisper:small",
+    },
+    SttPreset {
+        label: "Google Gemini STT (key)",
+        spec: "gemini:gemini-3.5-flash-lite",
+    },
+    SttPreset {
+        label: "OpenAI STT (key)",
+        spec: "openai:gpt-4o-mini-transcribe",
+    },
+];
+
 struct ModeInfo {
     title: &'static str,
     mode: Mode,
@@ -333,6 +370,7 @@ enum UiUpdate {
     Log(String),
     Answer(String),
     Transcribed(String),
+    SelectProvider(usize),
     TaskFinished {
         landed: bool,
         title: String,
@@ -396,6 +434,8 @@ struct Controls {
     autostop_chk: HWND,
     confirm_chk: HWND,
     captions_chk: HWND,
+    stt_lbl: HWND,
+    stt_cb: HWND,
     login_chk: HWND,
     hotkey_cb: HWND,
     stop_btn: HWND,
@@ -641,6 +681,9 @@ fn save_ui_settings(c: &Controls) {
                 s.set_key(var, &api_key);
             }
         }
+        let stt_idx = (unsafe { SendMessageW(c.stt_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
+            .min(STT_PRESETS.len() - 1);
+        s.stt_spec = STT_PRESETS[stt_idx].spec.to_string();
         s.mode_idx = c.shared.mode_idx.load(Ordering::Relaxed);
         s.app = app;
         s.always_on_top = topmost;
@@ -849,21 +892,30 @@ fn on_doctor(c: &Controls) {
     let mic_ok = {
         let prov_idx = unsafe { SendMessageW(c.prov_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
         let spec = PROVIDERS.get(prov_idx).map(|p| p.spec).unwrap_or("");
+        let stt_idx = (unsafe { SendMessageW(c.stt_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
+            .min(STT_PRESETS.len() - 1);
+        let stt_pref = STT_PRESETS[stt_idx].spec;
         let mut key = get_text(c.key_edit);
         let env_lookup = |k: &str| std::env::var(k).ok();
-        let res = if win::voice::pick_stt_spec(spec, &key, &env_lookup).is_some() {
-            "STT ready"
-        } else {
-            "STT needs API key or ASHBORN_STT=whisper-local"
-        };
+        let active_stt = win::voice::pick_stt_spec_with_pref(stt_pref, spec, &key, &env_lookup)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| "none (missing API key)".into());
         win::settings::zeroize_string(&mut key);
-        res
+        let onnx = win::setup::installed_onnx_model().unwrap_or("not downloaded");
+        let mag = if win::setup::probe_magnitude() { "up" } else { "down" };
+        let ollama = if win::setup::probe_ollama() { "up" } else { "down" };
+        let wl = if win::setup::probe_whisper_local() {
+            "up"
+        } else {
+            "down"
+        };
+        format!("STT={active_stt}; ONNX={onnx}; local servers: magnitude={mag}, ollama={ollama}, whisper-local={wl}")
     };
     let report = c
         .shared
         .settings
         .lock()
-        .map(|s| win::diag::build_report(env!("CARGO_PKG_VERSION"), dpi, &s, &brain_st, mic_ok))
+        .map(|s| win::diag::build_report(env!("CARGO_PKG_VERSION"), dpi, &s, &brain_st, &mic_ok))
         .unwrap_or_default();
     copy_to_clipboard(c.hwnd, &report);
     msg_box_info(
@@ -953,6 +1005,15 @@ fn start_brain(hwnd_raw: isize, shared: &Arc<Shared>, provider_idx: usize, api_k
     let mut envs: Vec<(&str, &str)> = vec![("ASHBORN_PROVIDER", preset.spec)];
     if preset.spec.starts_with("magnitude:") && std::env::var_os("ASHBORN_MAGNITUDE_BASE_URL").is_none() {
         envs.push(("ASHBORN_MAGNITUDE_BASE_URL", "http://127.0.0.1:10100/inference/v1"));
+    }
+    let stt_pref = shared
+        .settings
+        .lock()
+        .ok()
+        .map(|s| s.stt_spec.clone())
+        .unwrap_or_default();
+    if !stt_pref.is_empty() && stt_pref != win::voice::WINDOWS_SPEECH_SPEC {
+        envs.push(("ASHBORN_STT", stt_pref.as_str()));
     }
     if let Some(var) = preset.key_env
         && !api_key.trim().is_empty()
@@ -1260,12 +1321,7 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     let draw_shared = Arc::clone(&shared);
     let draw_cue: DrawCue = Box::new(move |cue| {
         let (inner, id, color, keep) = match cue {
-            OverlayCue::Styled {
-                cue,
-                id,
-                color,
-                keep,
-            } => (*cue, id, color, keep),
+            OverlayCue::Styled { cue, id, color, keep } => (*cue, id, color, keep),
             other => (other, None, None, false),
         };
         match inner {
@@ -1285,12 +1341,7 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
             }
             OverlayCue::Ellipse { x, y, w, h, label } => {
                 win::overlay::show_ellipse_styled(
-                    [
-                        x.round() as i32,
-                        y.round() as i32,
-                        w.round() as i32,
-                        h.round() as i32,
-                    ],
+                    [x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32],
                     &label,
                     id,
                     color,
@@ -1410,10 +1461,7 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
         &shared,
         UiUpdate::Status(StatusTone::Busy, if is_live { "Live" } else { "Working" }.into()),
     );
-    win::hud::show(
-        if is_live { "Live voice session" } else { &req.task },
-        Some(hwnd_raw),
-    );
+    win::hud::show(if is_live { "Live voice session" } else { &req.task }, Some(hwnd_raw));
     let log_shared = Arc::clone(&shared);
     let handlers = DesktopHandlers {
         voice_out: Some(voice_out),
@@ -1432,7 +1480,8 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
                 let clean = text.trim();
                 if !clean.is_empty() {
                     win::captions::show(if is_user { "You" } else { "Ashborn" }, clean, cc_on);
-                    if is_user && is_final
+                    if is_user
+                        && is_final
                         && let Some(dictated) = win::captions::parse_dictation_command(clean)
                     {
                         win::captions::save_dictation(&dictated, &req.app);
@@ -1645,6 +1694,9 @@ fn on_apply_provider(c: &Controls) {
 fn on_mic(c: &Controls) {
     let prov_idx = unsafe { SendMessageW(c.prov_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     let provider_spec = PROVIDERS.get(prov_idx).map(|p| p.spec).unwrap_or("");
+    let stt_idx = (unsafe { SendMessageW(c.stt_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
+        .min(STT_PRESETS.len() - 1);
+    let stt_pref = STT_PRESETS[stt_idx].spec;
     let mut api_key = get_text(c.key_edit);
     let saved_lookup = |k: &str| {
         std::env::var(k).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
@@ -1692,7 +1744,7 @@ fn on_mic(c: &Controls) {
             }
             return;
         };
-        let stt_choice = win::voice::pick_stt_spec(provider_spec, &api_key, &saved_lookup);
+        let stt_choice = win::voice::pick_stt_spec_with_pref(stt_pref, provider_spec, &api_key, &saved_lookup);
         win::settings::zeroize_string(&mut api_key);
         let hwnd_raw = c.hwnd.0 as isize;
         let shared = Arc::clone(&c.shared);
@@ -1833,7 +1885,7 @@ fn on_mic(c: &Controls) {
             *st = (StatusTone::Busy, "Interrupted".into());
         }
     }
-    let has_stt = win::voice::pick_stt_spec(provider_spec, &api_key, &saved_lookup).is_some();
+    let has_stt = win::voice::pick_stt_spec_with_pref(stt_pref, provider_spec, &api_key, &saved_lookup).is_some();
     win::settings::zeroize_string(&mut api_key);
     if !has_stt {
         if !c.shared.settings_open.swap(true, Ordering::Relaxed) {
@@ -1842,7 +1894,7 @@ fn on_mic(c: &Controls) {
         msg_box_info(
             c.hwnd,
             "Voice Input",
-            "Speech-to-text needs an OpenAI, Gemini, DeepSeek, or Groq key (or ASHBORN_STT=whisper-local), or Offline Demo.",
+            "Pick a local voice engine (Windows Offline, Whisper Local, or Parakeet v3) in Settings → Voice, or add an API key.",
             false,
         );
         return;
@@ -1904,6 +1956,8 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
             c.autostop_chk,
             c.confirm_chk,
             c.captions_chk,
+            c.stt_lbl,
+            c.stt_cb,
             c.login_chk,
             c.hotkey_cb,
         ] {
@@ -1918,7 +1972,7 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
 }
 
 fn settings_open_height(open: bool) -> i32 {
-    if open { 148 } else { 0 }
+    if open { 184 } else { 0 }
 }
 
 fn layout(c: &Controls, w: i32, h: i32) {
@@ -1990,6 +2044,11 @@ fn layout(c: &Controls, w: i32, h: i32) {
             let row4 = sy + s(112);
             let _ = MoveWindow(c.confirm_chk, pad + s(10), row4 + s(2), s(185), s(22), true);
             let _ = MoveWindow(c.captions_chk, pad + s(202), row4 + s(2), s(130), s(22), true);
+
+            let row5 = sy + s(146);
+            let _ = MoveWindow(c.stt_lbl, pad + s(10), row5 + s(5), s(44), s(18), true);
+            let stt_w = (inner_w - s(66)).max(s(140));
+            let _ = MoveWindow(c.stt_cb, pad + s(56), row5 + s(1), stt_w, s(200), true);
         }
 
         let act_top = s(198) + if settings_open { settings_h + s(10) } else { 0 };
@@ -3016,6 +3075,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
                     ID_MUTE | ID_AUTOSTOP | ID_CONFIRMATIONS | ID_CAPTIONS => save_ui_settings(c),
+                    ID_STT if code == CBN_SELCHANGE => save_ui_settings(c),
                     ID_LOGIN => {
                         let checked =
                             unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
@@ -3094,6 +3154,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             if !text.trim().is_empty() {
                                 set_text(c.task, &text);
                                 on_run(c);
+                            }
+                        }
+                        UiUpdate::SelectProvider(idx) => {
+                            if idx < PROVIDERS.len() {
+                                unsafe {
+                                    SendMessageW(c.prov_cb, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+                                }
+                                if let Ok(mut s) = c.shared.settings.lock() {
+                                    s.provider_spec = PROVIDERS[idx].spec.to_string();
+                                    let _ = win::settings::save(&s);
+                                }
                             }
                         }
                         UiUpdate::TaskFinished {
@@ -3626,6 +3697,30 @@ fn run_inner() -> Result<(), String> {
         font_caption,
     )
     .map_err(c_err)?;
+    let stt_lbl = child(hwnd, instance, w!("STATIC"), "Voice", 0, 0, font_caption).map_err(c_err)?;
+    let stt_cb = child(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+        ID_STT,
+        font_caption,
+    )
+    .map_err(c_err)?;
+    for p in STT_PRESETS {
+        let w = wide(p.label);
+        unsafe {
+            SendMessageW(stt_cb, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w.as_ptr() as isize)));
+        }
+    }
+    let init_stt = STT_PRESETS
+        .iter()
+        .position(|p| p.spec == saved.stt_spec.trim())
+        .unwrap_or(0);
+    unsafe {
+        SendMessageW(stt_cb, CB_SETCURSEL, Some(WPARAM(init_stt)), Some(LPARAM(0)));
+    }
     let login_chk = child(
         hwnd,
         instance,
@@ -3677,12 +3772,7 @@ fn run_inner() -> Result<(), String> {
             );
         }
         if init_confirmations {
-            SendMessageW(
-                confirm_chk,
-                BM_SETCHECK,
-                Some(WPARAM(BST_CHECKED_VAL)),
-                Some(LPARAM(0)),
-            );
+            SendMessageW(confirm_chk, BM_SETCHECK, Some(WPARAM(BST_CHECKED_VAL)), Some(LPARAM(0)));
         }
         if init_captions {
             SendMessageW(
@@ -3864,6 +3954,8 @@ fn run_inner() -> Result<(), String> {
         autostop_chk,
         confirm_chk,
         captions_chk,
+        stt_lbl,
+        stt_cb,
         login_chk,
         hotkey_cb,
         stop_btn,
@@ -3921,16 +4013,92 @@ fn run_inner() -> Result<(), String> {
         append_log(log_edit, &format!("recent [{mark} · {}s] {}", r.duration_s, r.title));
     }
 
+    let _ = win::setup::ensure_data_dir();
     let bg_hwnd = hwnd.0 as isize;
     let bg_shared = Arc::clone(&shared);
+    let auto_detect_local = open_settings_by_default;
     std::thread::spawn(move || {
-        if let Err(e) = start_brain(bg_hwnd, &bg_shared, init_prov, &init_key) {
+        let mut launch_prov = init_prov;
+        let mut launch_key = init_key;
+        if auto_detect_local
+            && let Some(local_spec) = win::setup::detect_local_provider_spec()
+            && let Some(idx) = provider_idx_from_spec(local_spec)
+        {
+            launch_prov = idx;
+            launch_key.clear();
+            post(bg_hwnd, &bg_shared, UiUpdate::SelectProvider(idx));
+            post(
+                bg_hwnd,
+                &bg_shared,
+                UiUpdate::Log(format!(
+                    "setup: detected local {} — selected automatically.",
+                    PROVIDERS[idx].label
+                )),
+            );
+        }
+        if let Err(e) = start_brain(bg_hwnd, &bg_shared, launch_prov, &launch_key) {
             post(bg_hwnd, &bg_shared, UiUpdate::Log(format!("error: {e}")));
             post(
                 bg_hwnd,
                 &bg_shared,
                 UiUpdate::Status(StatusTone::Error, "Not reachable".into()),
             );
+        }
+        if win::setup::auto_setup_enabled() {
+            let exe = std::env::current_exe().unwrap_or_default();
+            match win::setup::speech_model_status(&exe) {
+                win::setup::SpeechRuntimeStatus::Ready { installed } => {
+                    if !installed.is_empty() {
+                        post(
+                            bg_hwnd,
+                            &bg_shared,
+                            UiUpdate::Log(format!("setup: offline speech ready ({})", installed.join(", "))),
+                        );
+                    } else if win::setup::probe_whisper_local() {
+                        post(
+                            bg_hwnd,
+                            &bg_shared,
+                            UiUpdate::Log("setup: detected local Whisper server at 127.0.0.1:8178.".into()),
+                        );
+                    } else {
+                        let model = win::setup::DEFAULT_AUTO_STT_MODEL;
+                        post(
+                            bg_hwnd,
+                            &bg_shared,
+                            UiUpdate::Log(format!(
+                                "setup: downloading offline {model} speech model (~249 MB, SHA-256 verified)..."
+                            )),
+                        );
+                        let res = win::setup::install_speech_model(&exe, model, |line| {
+                            post(bg_hwnd, &bg_shared, UiUpdate::Log(line));
+                        });
+                        match res {
+                            Ok(()) => post(
+                                bg_hwnd,
+                                &bg_shared,
+                                UiUpdate::Log(format!("setup: offline {model} ready — voice works offline!")),
+                            ),
+                            Err(e) => post(
+                                bg_hwnd,
+                                &bg_shared,
+                                UiUpdate::Log(format!(
+                                    "setup: {model} download skipped ({e}); using built-in Windows Offline speech."
+                                )),
+                            ),
+                        }
+                    }
+                }
+                win::setup::SpeechRuntimeStatus::NeedsRuntime => {
+                    post(
+                        bg_hwnd,
+                        &bg_shared,
+                        UiUpdate::Log(
+                            "setup: ONNX speech runtime not bundled here; using Windows Offline speech (or install the latest MSI for built-in Whisper Small).".into(),
+                        ),
+                    );
+                }
+                win::setup::SpeechRuntimeStatus::Unavailable(_) => {}
+            }
         }
     });
 

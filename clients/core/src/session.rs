@@ -251,6 +251,12 @@ pub struct Client<T: Transport> {
     last_cmd_id: Option<String>,
     /// Last emitted `ax_focus` state for change-only deduplication (Mac parity).
     last_focus_state: Option<AxFocus>,
+    /// When the last action finished, so focus is re-sent once past the brain's
+    /// `FOCUS_REPORT_LAG_S` (1.2s) even if the focus element didn't change.
+    last_action_at: Option<Instant>,
+    /// Whether a `client.state` report has already been emitted after the
+    /// settle delay following `last_action_at`.
+    focus_settled_after_action: bool,
     /// Compact 24-byte signature `(fnv1a_64, len, [w, h])` of the last uploaded frame
     /// to skip redundant identical frames on idle ticks.
     last_frame_sig: Option<(u64, usize, [u32; 2])>,
@@ -297,6 +303,8 @@ impl<T: Transport> Client<T> {
             fg_target: None,
             last_cmd_id: None,
             last_focus_state: None,
+            last_action_at: None,
+            focus_settled_after_action: true,
             last_frame_sig: None,
             dirty_after_action: true,
             audio_seq: 0,
@@ -733,6 +741,8 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
         self.last_cmd_id = Some(c.cmd_id.clone());
+        self.last_action_at = Some(Instant::now());
+        self.focus_settled_after_action = false;
         self.dirty_after_action = true;
         let at = self.now();
         match outcome {
@@ -1053,15 +1063,35 @@ impl<T: Transport> Client<T> {
         if let Some(f) = &mut ax_focus {
             f.after_cmd = self.last_cmd_id.clone();
         }
-        // Only emit when we have a focus reading AND it changed (keeps traffic
-        // low and avoids extra envelopes in tests, matching Mac `publishState`).
+        // Must exceed brain `FOCUS_REPORT_LAG_S` (1.2s) so `dispatch.client_focus()`
+        // stops treating the post-action focus report as pre-dating the action.
+        const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(1250);
+        let settled_now = self.last_action_at.is_some_and(|t| t.elapsed() >= FOCUS_SETTLE_DELAY);
+        let needs_settle_refresh = settled_now && !self.focus_settled_after_action;
+
         let Some(ref focus_val) = ax_focus else {
+            if self.last_focus_state.take().is_some() {
+                if settled_now {
+                    self.focus_settled_after_action = true;
+                }
+                let state = ClientState {
+                    held: self.b.input.held(),
+                    frontmost_app: privacy::frontmost_for_wire(target, &self.cfg.scope),
+                    pointer: self.b.input.pointer().unwrap_or(Point { x: 0.0, y: 0.0 }),
+                    drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+                    ax_focus: None,
+                };
+                return self.send(ev::CLIENT_STATE, &state);
+            }
             return Ok(());
         };
-        if self.last_focus_state.as_ref() == Some(focus_val) {
+        if !needs_settle_refresh && self.last_focus_state.as_ref() == Some(focus_val) {
             return Ok(());
         }
         self.last_focus_state = Some(focus_val.clone());
+        if settled_now {
+            self.focus_settled_after_action = true;
+        }
         let state = ClientState {
             held: self.b.input.held(),
             frontmost_app: privacy::frontmost_for_wire(target, &self.cfg.scope),
@@ -1153,7 +1183,11 @@ fn extract_quoted(input: &str) -> (&str, Option<String>, &str) {
 
 /// Parse a named color (`draw.py` `COLORS`) or `#RRGGBB[AA]` hex token into `[r, g, b]`.
 pub fn parse_overlay_color(raw: &str) -> Option<[u8; 3]> {
-    let val = raw.trim().strip_prefix("color=").unwrap_or(raw.trim()).to_ascii_lowercase();
+    let val = raw
+        .trim()
+        .strip_prefix("color=")
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
     if let Some(hex) = val.strip_prefix('#')
         && (hex.len() == 6 || hex.len() == 8)
     {
@@ -1251,12 +1285,7 @@ fn parse_overlay_cue_with_table(
         let n: u32 = tok.strip_prefix('#')?.parse().ok()?;
         let el = elements?.iter().find(|e| e.n == Some(n))?;
         let (x, y) = to_pt(el.x as f64, el.y as f64);
-        Some((
-            x,
-            y,
-            (el.w as f64 * scale).max(12.0),
-            (el.h as f64 * scale).max(12.0),
-        ))
+        Some((x, y, (el.w as f64 * scale).max(12.0), (el.h as f64 * scale).max(12.0)))
     };
 
     // Strip trailing option tokens like `@id`, `color=...`, `keep`, `straight`.
@@ -1698,5 +1727,81 @@ mod tests {
         let mut c2 = Client::new(cfg2, t2, fakes::backends(None).0);
         c2.set_open_handler(Box::new(|_| Ok("app")));
         assert!(c2.open("notepad").is_err());
+    }
+
+    #[test]
+    fn focus_resends_once_after_settle_delay_and_clears_on_none() {
+        use crate::backend::Accessibility;
+        use crate::fakes;
+        use crate::privacy::{AxNode, TargetBinding};
+        use crate::protocol::{AxElement, AxFocus};
+        use crate::transport::{Incoming, mem_pair};
+        use std::sync::{Arc, Mutex};
+
+        struct StubAx(Arc<Mutex<Option<AxFocus>>>);
+        impl Accessibility for StubAx {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _: TargetBinding,
+                _: &AxElement,
+                _: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Err("unused".into())
+            }
+            fn focused(&mut self, _: Option<TargetBinding>) -> Option<AxFocus> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        let focus = Arc::new(Mutex::new(Some(AxFocus {
+            role: "AXSearchField".into(),
+            title: "Search".into(),
+            context: None,
+            after_cmd: None,
+        })));
+        let (t, mut peer) = mem_pair();
+        let mut backends = fakes::backends(None).0;
+        backends.ax = Box::new(StubAx(Arc::clone(&focus)));
+        let mut c = Client::new(ClientConfig::new("test"), t, backends);
+        c.last_cmd_id = Some("c_000000000001".into());
+        c.last_action_at = Some(Instant::now());
+        c.focus_settled_after_action = false;
+
+        // First call sends immediately (pre-settle).
+        c.report_focus().unwrap();
+        assert!(matches!(
+            peer.recv(Duration::from_millis(50)),
+            Ok(Some(Incoming::Text(_)))
+        ));
+
+        // Immediate repeat is deduplicated before the settle delay.
+        c.report_focus().unwrap();
+        assert!(matches!(peer.recv(Duration::from_millis(20)), Ok(None)));
+
+        // Once past FOCUS_REPORT_LAG_S (1.2s), it re-sends once even with identical focus.
+        c.last_action_at = Instant::now().checked_sub(Duration::from_millis(1300));
+        c.report_focus().unwrap();
+        assert!(matches!(
+            peer.recv(Duration::from_millis(50)),
+            Ok(Some(Incoming::Text(_)))
+        ));
+        assert!(c.focus_settled_after_action);
+
+        // Subsequent unchanged call is deduplicated again.
+        c.report_focus().unwrap();
+        assert!(matches!(peer.recv(Duration::from_millis(20)), Ok(None)));
+
+        // Transitioning from Some -> None emits one clear report and then stays quiet.
+        *focus.lock().unwrap() = None;
+        c.report_focus().unwrap();
+        let Ok(Some(Incoming::Text(msg))) = peer.recv(Duration::from_millis(50)) else {
+            panic!("expected focus clear client.state");
+        };
+        assert!(!msg.contains("AXSearchField"));
+        c.report_focus().unwrap();
+        assert!(matches!(peer.recv(Duration::from_millis(20)), Ok(None)));
     }
 }
