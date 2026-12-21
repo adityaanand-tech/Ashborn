@@ -586,6 +586,7 @@ pub fn transcribe_wav(
         c
     };
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     cmd.arg("transcribe").arg(wav_path).args(["--stt", stt_spec]);
     if let Some((k, v)) = env_kv {
         cmd.env(k, v);

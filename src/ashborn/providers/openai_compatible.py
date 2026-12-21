@@ -69,6 +69,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
         self._model_resolved = bool(model) and model.strip().lower() not in {"auto", "default"}
+        self._text_only = False
 
     async def _resolve_model(self) -> str:
         """Discover the first loaded model from `{base_url}/models` when `model` is `auto` or blank."""
@@ -104,7 +105,8 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+        use_images = () if self._text_only else images
+        p = build_payload(self.model, messages, use_images, max_tokens)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -124,30 +126,55 @@ class OpenAICompatibleProvider:
         if not self._model_resolved:
             await self._resolve_model()
         self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-            model_spec=self.name,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") == "length":
-                    self.timing.truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
-        self.timing.mark_done()
+        retried_text = False
+        while True:
+            yielded = False
+            try:
+                async for ev in sse_json(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers(),
+                    payload=self.payload(messages, images, max_tokens),
+                    timing=self.timing,
+                    base_url=self.base_url,
+                    model_spec=self.name,
+                ):
+                    if "error" in ev:
+                        err = ev["error"]
+                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                    for choice in ev.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            yielded = True
+                            self.timing.mark_token()
+                            yield text
+                        if choice.get("finish_reason") == "length":
+                            self.timing.truncated = True
+                    usage = ev.get("usage")
+                    if usage:
+                        self.timing.input_tokens = usage.get("prompt_tokens")
+                        self.timing.output_tokens = usage.get("completion_tokens")
+                self.timing.mark_done()
+                return
+            except ProviderError as exc:
+                low = str(exc).lower()
+                image_rejected = (
+                    not yielded
+                    and not retried_text
+                    and not self._text_only
+                    and bool(images)
+                    and low.startswith("http 400")
+                    and any(
+                        tok in low
+                        for tok in ("image", "vision", "multimodal", "content", "input_type", "media", "unsupported")
+                    )
+                )
+                if image_rejected:
+                    self._text_only = True
+                    retried_text = True
+                    self.timing = StreamTiming()
+                    continue
+                raise
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:
