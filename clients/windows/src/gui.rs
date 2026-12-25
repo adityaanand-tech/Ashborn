@@ -1343,7 +1343,11 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
     let consent =
         Gate::new(ashborn_client_core::consent::default_path(), false, consent_ask).sharing(disclosure(&args));
 
+    let confirm_shared = Arc::clone(&shared);
     let confirm_ask: ConfirmAsk = Box::new(move |r| {
+        if !confirm_shared.confirmations.load(Ordering::Relaxed) {
+            return true;
+        }
         // Non-activating floating pill with countdown timer: never steals
         // keyboard focus from the user's active app and never appears in screenshots.
         win::confirm::ask(&r.summary, None)
