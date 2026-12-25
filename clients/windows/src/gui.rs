@@ -846,8 +846,23 @@ fn show_tray_menu(hwnd: HWND, c: &Controls) {
 
 fn on_history(c: &Controls) {
     let recent = c.shared.settings.lock().map(|s| s.recent.clone()).unwrap_or_default();
-    if recent.is_empty() {
-        msg_box_info(c.hwnd, "History", "No completed tasks yet.", false);
+    let dictations = win::captions::load_dictations(1);
+    if dictations.is_empty() && recent.is_empty() {
+        msg_box_info(c.hwnd, "History", "No completed tasks or dictations yet.", false);
+        return;
+    }
+    if !dictations.is_empty() {
+        let hwnd_raw = c.hwnd.0 as isize;
+        let shared = Arc::clone(&c.shared);
+        win::history_ui::open_dictation_history(
+            c.hwnd,
+            move |owner, text| {
+                copy_to_clipboard(owner, text);
+            },
+            move |text| {
+                post(hwnd_raw, &shared, UiUpdate::Dictated(text.to_string()));
+            },
+        );
         return;
     }
     let mut text = String::from("Recent tasks (click Yes to load the latest task back into the box):\r\n\r\n");
@@ -1513,7 +1528,7 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
                         && is_final
                         && let Some(dictated) = win::captions::parse_dictation_command(clean)
                     {
-                        let refined = win::vocab::process_transcript(&dictated);
+                        let refined = win::vocab::process_transcript_for(&dictated, &req.app);
                         if !refined.is_empty() {
                             win::captions::save_dictation(&refined, &req.app);
                         }
@@ -1736,6 +1751,15 @@ fn on_dictate(c: &Controls) {
             }
             c.shared.dictate_mode.store(true, Ordering::Relaxed);
             c.shared.listening.store(true, Ordering::Relaxed);
+            if !c.shared.muted.load(Ordering::Relaxed) {
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn MessageBeep(u_type: u32) -> i32;
+                }
+                unsafe {
+                    let _ = MessageBeep(0x40);
+                }
+            }
             win::captions::show("Dictate", "Listening...", true);
             unsafe {
                 let _ = SetTimer(Some(c.hwnd), TIMER_MIC, 60, None);
@@ -2047,7 +2071,7 @@ fn selected_stt_spec(c: &Controls) -> &'static str {
 fn refresh_stt_download_btn(c: &Controls) {
     let spec = selected_stt_spec(c);
     let busy = c.shared.stt_downloading.load(Ordering::Relaxed);
-    let enable = !busy && win::setup::is_onnx_model_spec(spec) && !win::setup::is_onnx_model_installed(spec);
+    let enable = !busy && win::setup::is_onnx_model_spec(spec);
     unsafe {
         let _ = EnableWindow(c.stt_dl_btn, enable);
         let _ = InvalidateRect(Some(c.stt_dl_btn), None, false);
@@ -2060,8 +2084,22 @@ fn on_download_stt(c: &Controls) {
         return;
     }
     if win::setup::is_onnx_model_installed(spec) {
-        append_log(c.log_edit, &format!("voice: {spec} is already downloaded and ready."));
+        let prompt = format!("Remove downloaded speech model {spec} to free disk space?");
+        if !msg_box_yes_no(c.hwnd, "Remove Voice Model", &prompt) {
+            return;
+        }
+        if c.shared.stt_downloading.swap(true, Ordering::Relaxed) {
+            return;
+        }
         refresh_stt_download_btn(c);
+        let hwnd_raw = c.hwnd.0 as isize;
+        let shared = Arc::clone(&c.shared);
+        let spec_owned = spec.to_string();
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let res = win::setup::remove_speech_model(&exe, &spec_owned);
+            post(hwnd_raw, &shared, UiUpdate::SttDownloadDone(spec_owned, res));
+        });
         return;
     }
     if c.shared.stt_downloading.swap(true, Ordering::Relaxed) {
@@ -3375,7 +3413,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 let _ = InvalidateRect(Some(c.mic_btn), None, false);
                             }
                             if !text.trim().is_empty() {
-                                copy_to_clipboard(hwnd, &text);
+                                // Type directly via SendInput without clobbering the user's clipboard.
+                                // Dictations are still saved in dictations.jsonl for Ctrl+Alt+V recall.
                                 let txt = text.clone();
                                 std::thread::spawn(move || {
                                     // Brief settle so any modifier keys from Ctrl+Shift+D are released.
@@ -3401,9 +3440,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                         UiUpdate::SttDownloadDone(spec, res) => {
                             c.shared.stt_downloading.store(false, Ordering::Relaxed);
+                            let now_ready = win::setup::is_onnx_model_installed(&spec);
                             match res {
-                                Ok(()) => append_log(c.log_edit, &format!("voice: {spec} ready — works offline now!")),
-                                Err(e) => append_log(c.log_edit, &format!("voice: {spec} download failed ({e})")),
+                                Ok(()) if now_ready => {
+                                    append_log(c.log_edit, &format!("voice: {spec} ready — works offline now!"))
+                                }
+                                Ok(()) => append_log(c.log_edit, &format!("voice: removed {spec}.")),
+                                Err(e) => append_log(c.log_edit, &format!("voice: {spec} failed ({e})")),
                             }
                             refresh_stt_download_btn(c);
                         }

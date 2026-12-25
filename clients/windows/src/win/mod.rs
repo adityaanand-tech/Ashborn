@@ -6,6 +6,7 @@ pub mod captions;
 pub mod capture;
 pub mod confirm;
 pub mod diag;
+pub mod history_ui;
 pub mod hud;
 pub mod icon;
 pub mod input;

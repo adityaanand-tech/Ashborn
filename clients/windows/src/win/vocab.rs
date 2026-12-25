@@ -11,9 +11,13 @@ const TEMPLATE: &str = "\
 # Ashborn custom vocabulary & word replacements
 # One rule per line: wrong => right
 # Matching is case-insensitive and respects word boundaries.
+# Optional [app] sections scope rules to a specific app (matching Hex per-app rules).
 # Examples (remove '#' to enable):
 # ash born => Ashborn
 # gamma 4 => Gemma 4
+#
+# [code]
+# async await => async/await
 ";
 
 pub fn replacements_path() -> Option<PathBuf> {
@@ -34,12 +38,28 @@ pub fn ensure_replacements_file() {
     let _ = fs::write(&path, TEMPLATE);
 }
 
-/// Parse `wrong => right` (or `wrong -> right`) rules, sorted longest-match first.
+/// Parse global `wrong => right` (or `wrong -> right`) rules, ignoring `[app]` sections.
 pub fn parse_replacements(content: &str) -> Vec<(String, String)> {
+    parse_replacements_for(content, "")
+}
+
+/// Parse global rules plus any `[section]` matching `app` (case-insensitive substring),
+/// sorted longest-match first.
+pub fn parse_replacements_for(content: &str, app: &str) -> Vec<(String, String)> {
+    let app_low = app.trim().to_ascii_lowercase();
+    let mut section = String::new();
     let mut rules = Vec::new();
     for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim().to_ascii_lowercase();
+            continue;
+        }
+        let applies = section.is_empty() || (!app_low.is_empty() && app_low.contains(&section));
+        if !applies {
             continue;
         }
         let pair = line.split_once("=>").or_else(|| line.split_once("->"));
@@ -57,14 +77,24 @@ pub fn parse_replacements(content: &str) -> Vec<(String, String)> {
 }
 
 pub fn load_replacements_from(path: &Path) -> Vec<(String, String)> {
+    load_replacements_for_from(path, "")
+}
+
+pub fn load_replacements_for_from(path: &Path, app: &str) -> Vec<(String, String)> {
     fs::read_to_string(path)
-        .map(|s| parse_replacements(&s))
+        .map(|s| parse_replacements_for(&s, app))
         .unwrap_or_default()
 }
 
 pub fn load_replacements() -> Vec<(String, String)> {
     replacements_path()
         .map(|p| load_replacements_from(&p))
+        .unwrap_or_default()
+}
+
+pub fn load_replacements_for(app: &str) -> Vec<(String, String)> {
+    replacements_path()
+        .map(|p| load_replacements_for_from(&p, app))
         .unwrap_or_default()
 }
 
@@ -158,13 +188,18 @@ pub fn cleanup_transcript(raw: &str) -> String {
     out
 }
 
-/// Clean filler words/spacing and apply user rules from `replacements.txt`.
+/// Clean filler words/spacing and apply global rules from `replacements.txt`.
 pub fn process_transcript(raw: &str) -> String {
+    process_transcript_for(raw, "")
+}
+
+/// Clean filler words/spacing and apply global + `[app]` rules from `replacements.txt`.
+pub fn process_transcript_for(raw: &str, app: &str) -> String {
     let cleaned = cleanup_transcript(raw);
     if cleaned.is_empty() {
         return cleaned;
     }
-    let rules = load_replacements();
+    let rules = load_replacements_for(app);
     apply_replacements(&cleaned, &rules)
 }
 
@@ -209,5 +244,23 @@ mod tests {
             "open youtube, please!"
         );
         assert_eq!(cleanup_transcript("uh um"), "");
+    }
+
+    #[test]
+    fn parse_replacements_for_scopes_app_sections() {
+        let src = "
+            ash born => Ashborn
+            [code]
+            async await => async/await
+            [brave]
+            zee news => Zee News
+        ";
+        let code_rules = parse_replacements_for(src, "VS Code");
+        assert!(code_rules.iter().any(|(f, t)| f == "async await" && t == "async/await"));
+        assert!(code_rules.iter().any(|(f, t)| f == "ash born" && t == "Ashborn"));
+        assert!(!code_rules.iter().any(|(f, _)| f == "zee news"));
+
+        let global_rules = parse_replacements(src);
+        assert_eq!(global_rules, vec![("ash born".into(), "Ashborn".into())]);
     }
 }

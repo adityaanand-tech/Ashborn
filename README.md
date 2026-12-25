@@ -7,8 +7,8 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml"><img src="https://github.com/adityaanand-tech/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/adityaanand-tech/freefall/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.14-FF6233" alt="Release v0.3.14"></a>
+  <a href="https://github.com/adityaanand-tech/Ashborn/actions/workflows/ci.yml"><img src="https://github.com/adityaanand-tech/Ashborn/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/adityaanand-tech/Ashborn/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.17-FF6233" alt="Release v0.3.17"></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue" alt="License: Apache-2.0 and MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20silicon-black?logo=apple" alt="macOS 14 or later">
@@ -46,40 +46,40 @@
 
 ## Install
 
-Latest release: **[v0.3.14](https://github.com/adityaanand-tech/freefall/releases/latest)**
+Latest release: **[v0.3.17](https://github.com/adityaanand-tech/Ashborn/releases/latest)**
 
 <p align="center">
-  <a href="https://github.com/adityaanand-tech/freefall/releases/latest/download/Ashborn-windows-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(.msi)-0078D4?style=for-the-badge&logo=windows" alt="Download Ashborn for Windows (MSI)"></a>
+  <a href="https://github.com/adityaanand-tech/Ashborn/releases/latest/download/Ashborn-windows-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(.msi)-0078D4?style=for-the-badge&logo=windows" alt="Download Ashborn for Windows (MSI)"></a>
   &nbsp;
-  <a href="https://github.com/adityaanand-tech/freefall/releases/latest/download/Ashborn-macOS.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(.dmg)-000000?style=for-the-badge&logo=apple" alt="Download Ashborn for macOS (DMG)"></a>
+  <a href="https://github.com/adityaanand-tech/Ashborn/releases/latest/download/Ashborn-macOS.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(.dmg)-000000?style=for-the-badge&logo=apple" alt="Download Ashborn for macOS (DMG)"></a>
   &nbsp;
-  <a href="https://github.com/adityaanand-tech/freefall/releases/latest/download/Ashborn-linux-x86_64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(.AppImage)-333333?style=for-the-badge&logo=linux" alt="Download Ashborn for Linux (AppImage)"></a>
+  <a href="https://github.com/adityaanand-tech/Ashborn/releases/latest/download/Ashborn-linux-x86_64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(.AppImage)-333333?style=for-the-badge&logo=linux" alt="Download Ashborn for Linux (AppImage)"></a>
 </p>
 
 ### Windows (x64)
 
-1. Download **`Ashborn-windows-x64.msi`** from the [latest release](https://github.com/adityaanand-tech/freefall/releases/latest) and run it (the installer is currently unsigned — if SmartScreen prompts, click **More info → Run anyway**).
+1. Download **`Ashborn-windows-x64.msi`** from the [latest release](https://github.com/adityaanand-tech/Ashborn/releases/latest) and run it (the installer is currently unsigned — if SmartScreen prompts, click **More info → Run anyway**).
 2. Launch **Ashborn** from the Desktop shortcut (native desktop window) or **Start menu → Ashborn** (CLI launcher).
 3. On first launch, open **Settings**, choose a model and paste your API key (encrypted with Windows DPAPI), or select **Offline Demo** to try Ashborn with no key.
 
 To build the Windows MSI from source (requires Rust `stable-x86_64-pc-windows-gnu` or MSVC, Python 3.13, and PowerShell 7):
 
 ```powershell
-git clone https://github.com/adityaanand-tech/freefall.git
-cd freefall
+git clone https://github.com/adityaanand-tech/Ashborn.git
+cd Ashborn
 pwsh -NoProfile -ExecutionPolicy Bypass -File clients\windows\packaging\build-msi.ps1
 ```
 
 ### macOS (14+, Apple silicon)
 
-1. Download **`Ashborn-macOS.dmg`** from the [latest release](https://github.com/adityaanand-tech/freefall/releases/latest), drag Ashborn to **Applications**, and open it.
+1. Download **`Ashborn-macOS.dmg`** from the [latest release](https://github.com/adityaanand-tech/Ashborn/releases/latest), drag Ashborn to **Applications**, and open it.
 2. Since the DMG is not yet Developer ID notarized, approve the first launch in **System Settings → Privacy & Security → Open Anyway** (on macOS 14, right-click → **Open**).
 3. Onboarding walks through Screen Recording, Accessibility, and Microphone permissions for **Ashborn**.
 
 Intel Macs are not supported ([details](#intel-mac)). To build from source (Command Line Tools + Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-git clone https://github.com/adityaanand-tech/freefall.git && cd freefall
+git clone https://github.com/adityaanand-tech/Ashborn.git && cd Ashborn
 make app                      # Python brain in .venv + Ashborn.app
 open app/build/Ashborn.app
 ```

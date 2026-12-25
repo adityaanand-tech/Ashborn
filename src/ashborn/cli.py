@@ -1603,6 +1603,14 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+    dict_p = sub.add_parser("dictations", help="list or search saved local voice dictations")
+    dsub = dict_p.add_subparsers(dest="dict_cmd")
+    dl = dsub.add_parser("list", help="list recent dictations")
+    dl.add_argument("--limit", type=int, default=20)
+    ds = dsub.add_parser("search", help="search dictations by text or app")
+    ds.add_argument("query")
+    ds.add_argument("--limit", type=int, default=20)
+    dict_p.set_defaults(func=cmd_dictations)
     return p
 
 
@@ -1621,6 +1629,39 @@ def _running_apps() -> list[tuple[str, str]]:
         if shown and url is not None:
             out.append((str(url.lastPathComponent()), str(shown)))
     return out
+
+
+def cmd_dictations(args) -> int:
+    """List or search saved local voice dictations (matching `hex history`)."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        print("no saved dictations")
+        return 0
+    path = Path(base) / "Ashborn" / "dictations.jsonl"
+    if not path.is_file():
+        print("no saved dictations")
+        return 0
+    needle = (getattr(args, "query", "") or "").strip().lower()
+    limit = max(1, min(int(getattr(args, "limit", 20) or 20), 200))
+    shown = 0
+    for raw in reversed(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+        if shown >= limit:
+            break
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        app = str(item.get("app") or "desktop")
+        text = item["text"]
+        if needle and needle not in text.lower() and needle not in app.lower():
+            continue
+        print(f"[{app}] {text}")
+        shown += 1
+    if shown == 0:
+        print("no matching dictations" if needle else "no saved dictations")
+    return 0
 
 
 def cmd_notes(args) -> int:

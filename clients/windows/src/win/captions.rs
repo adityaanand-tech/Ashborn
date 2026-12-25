@@ -217,6 +217,40 @@ pub fn load_dictations(limit: usize) -> Vec<SavedDictation> {
         .unwrap_or_default()
 }
 
+/// Remove the first matching dictation entry `(ts, text)` from `path`.
+pub fn delete_dictation_from(path: &Path, ts: u64, text: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut removed = false;
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|line| {
+            if !removed
+                && json_extract_u64(line, "ts") == ts
+                && json_extract_string(line, "text").as_deref() == Some(text)
+            {
+                removed = true;
+                return false;
+            }
+            true
+        })
+        .collect();
+    if !removed {
+        return false;
+    }
+    let out = if kept.is_empty() {
+        String::new()
+    } else {
+        kept.join("\n") + "\n"
+    };
+    fs::write(path, out.as_bytes()).is_ok()
+}
+
+pub fn delete_dictation(ts: u64, text: &str) -> bool {
+    dictations_path().is_some_and(|p| delete_dictation_from(&p, ts, text))
+}
+
 struct CaptionState {
     speaker: Mutex<String>,
     text: Mutex<String>,
@@ -599,7 +633,12 @@ mod tests {
         assert_eq!(items[0].app, "brave");
         assert_eq!(items[1].text, "First note\nwith \"quotes\"");
         assert_eq!(items[1].app, "notepad");
+        assert!(delete_dictation_from(&path, items[0].ts, "Second note"));
+        let after = load_dictations_from(&path, 10);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, "First note\nwith \"quotes\"");
 
+        let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&dir);
     }
 }

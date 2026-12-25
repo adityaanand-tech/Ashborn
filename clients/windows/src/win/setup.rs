@@ -328,6 +328,28 @@ pub fn install_speech_model(exe: &Path, model_spec: &str, on_log: impl Fn(String
     Err(format!("speech model download exited with {status}"))
 }
 
+/// Remove a downloaded ONNX speech model via `ashborn.cli speech-model remove`.
+pub fn remove_speech_model(exe: &Path, model_spec: &str) -> Result<(), String> {
+    let mut cmd = python_cmd(exe).ok_or_else(|| "bundled Python runtime not found".to_string())?;
+    cmd.args(["speech-model", "remove", model_spec]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to remove speech model: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let detail = if let Some(rest) = stdout.strip_prefix("error ") {
+        rest.trim().to_string()
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("speech-model remove exited with {}", out.status)
+    };
+    Err(detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

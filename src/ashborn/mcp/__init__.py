@@ -203,6 +203,51 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Select a supported input mode while idle. Only the app can grant drive consent."""
         return await bridge.call("set_mode", mode=mode)
 
+    @m.tool()
+    async def ashborn_dictations(
+        limit: int = Field(default=20, ge=1, le=100),
+        query: str = Field(default="", description="Optional case-insensitive substring filter"),
+    ) -> list[dict]:
+        """Read recent saved voice dictations (read-only) from local Ashborn storage."""
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            return []
+        path = Path(base) / "Ashborn" / "dictations.jsonl"
+        if not path.is_file():
+            return []
+        needle = query.strip().lower()
+        rows: list[dict] = []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        for raw in reversed(lines):
+            if len(rows) >= limit:
+                break
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                continue
+            text = item["text"]
+            app = str(item.get("app") or "desktop")
+            if needle and needle not in text.lower() and needle not in app.lower():
+                continue
+            rows.append({"ts": int(item.get("ts") or 0), "app": app, "text": text})
+        return rows
+
+    @m.tool()
+    async def ashborn_notes() -> dict[str, list[str]]:
+        """Read saved per-app notes (read-only) from local Ashborn storage."""
+        from ..app_notes import AppNotes
+
+        cfg = load_config()
+        try:
+            return AppNotes.in_data_dir(cfg.data_dir).all()
+        except Exception:
+            return {}
+
     return m
 
 
