@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, MSG, PostMessageW, RegisterClassW, SM_CYSCREEN,
-    SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, MSG, PostMessageW, RegisterClassW, SM_CYSCREEN, SW_HIDE,
+    SW_SHOWNOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DESTROY, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -38,6 +38,8 @@ const BASE_W: i32 = 620;
 const BASE_H: i32 = 54;
 const BASE_BOTTOM_OFFSET: i32 = 76; // sits cleanly above the mini-HUD pill
 const MAX_SAVED: usize = 200;
+/// Retain saved dictations for 7 days by default (matching `anomalyco/hex`).
+const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
 // High-contrast dark translucent-style pill readable on both light and dark apps.
 const COL_BG: u32 = 0x001B_1715;
@@ -168,12 +170,21 @@ pub fn save_dictation_to(path: &Path, text: &str, app: &str) -> Result<(), Strin
     );
     let mut existing = fs::read_to_string(path).unwrap_or_default();
     existing.push_str(&line);
-    // Keep only the newest MAX_SAVED entries to bound disk usage.
-    let lines: Vec<&str> = existing.lines().collect();
-    let trimmed = if lines.len() > MAX_SAVED {
-        lines[lines.len() - MAX_SAVED..].join("\n") + "\n"
+    // Keep only recent entries within RETENTION_SECS and capped at MAX_SAVED.
+    let cutoff = ts.saturating_sub(RETENTION_SECS);
+    let kept: Vec<&str> = existing
+        .lines()
+        .filter(|l| {
+            let entry_ts = json_extract_u64(l, "ts");
+            entry_ts == 0 || entry_ts >= cutoff
+        })
+        .collect();
+    let trimmed = if kept.len() > MAX_SAVED {
+        kept[kept.len() - MAX_SAVED..].join("\n") + "\n"
+    } else if kept.is_empty() {
+        String::new()
     } else {
-        existing
+        kept.join("\n") + "\n"
     };
     fs::write(path, trimmed.as_bytes()).map_err(|e| format!("write dictations: {e}"))
 }

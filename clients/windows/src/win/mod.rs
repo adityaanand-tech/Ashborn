@@ -18,6 +18,7 @@ pub mod probe;
 pub mod settings;
 pub mod setup;
 pub mod update;
+pub mod vocab;
 pub mod voice;
 
 use ashborn_client_core::backend::Backends;

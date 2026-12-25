@@ -349,3 +349,37 @@ impl WinInput {
         Ok(names)
     }
 }
+
+/// Type UTF-16 text directly into whichever window currently has keyboard focus
+/// (used by the Hex-inspired `Ctrl+Shift+D` dictate-at-cursor shortcut).
+/// Tagged with `EXTRA_INFO` so Ashborn's user-input hooks ignore it.
+pub fn type_unicode_global(text: &str) -> Result<(), String> {
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.encode_utf16().count() * 2);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYBD_EVENT_FLAGS(flags),
+                        time: 0,
+                        dwExtraInfo: EXTRA_INFO,
+                    },
+                },
+            });
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: valid slice of INPUT records; SendInput copies synchronously.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent < inputs.len() {
+        return Err("input: Windows blocked typing dictated text".into());
+    }
+    Ok(())
+}

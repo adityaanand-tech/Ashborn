@@ -129,6 +129,28 @@ pub fn installed_onnx_model() -> Option<&'static str> {
     models_root().and_then(|r| installed_onnx_model_in(&r))
 }
 
+/// Returns true when `spec` is one of the pinned on-device ONNX speech models.
+pub fn is_onnx_model_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    ONNX_MODELS.iter().any(|m| m.spec == trimmed)
+}
+
+/// Returns true when a specific ONNX speech model is completely downloaded on disk.
+pub fn is_onnx_model_installed_in(root: &Path, spec: &str) -> bool {
+    let trimmed = spec.trim();
+    let Some(m) = ONNX_MODELS.iter().find(|m| m.spec == trimmed) else {
+        return false;
+    };
+    let dir = root.join(m.folder);
+    m.files
+        .iter()
+        .all(|(name, size)| std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() == *size))
+}
+
+pub fn is_onnx_model_installed(spec: &str) -> bool {
+    models_root().is_some_and(|r| is_onnx_model_installed_in(&r, spec))
+}
+
 /// Loopback-only HTTP/1.0 GET probe with a strict timeout and small read cap.
 pub fn probe_http_ok(addr: &str, path: &str, timeout: Duration) -> bool {
     let Ok(sock) = addr.parse::<SocketAddr>() else {
@@ -358,6 +380,12 @@ mod tests {
             f.set_len(*size).unwrap();
         }
         assert_eq!(installed_onnx_model_in(&dir), Some("whisper:small"));
+        assert!(is_onnx_model_spec("whisper:small"));
+        assert!(is_onnx_model_spec("whisper:turbo"));
+        assert!(is_onnx_model_spec("canary:180m-flash"));
+        assert!(!is_onnx_model_spec("windows-speech"));
+        assert!(is_onnx_model_installed_in(&dir, "whisper:small"));
+        assert!(!is_onnx_model_installed_in(&dir, "parakeet:v3"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

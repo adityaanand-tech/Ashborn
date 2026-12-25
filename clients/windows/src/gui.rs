@@ -75,6 +75,8 @@ const ID_UPDATE: i32 = 137;
 const ID_CAPTIONS: i32 = 138;
 const ID_STT: i32 = 139;
 const ID_QUIT: i32 = 140;
+const ID_STT_DOWNLOAD: i32 = 141;
+const ID_VOCAB: i32 = 142;
 
 const WM_APP_EVENT: u32 = WM_APP + 1;
 const WM_TRAY_MSG: u32 = WM_APP + 2;
@@ -99,11 +101,15 @@ const BST_UNCHECKED_VAL: usize = 0;
 
 const ID_HOTKEY_SUMMON: i32 = 1;
 const ID_HOTKEY_MIC: i32 = 2;
+const ID_HOTKEY_PASTE_LAST: i32 = 3;
+const ID_HOTKEY_DICTATE: i32 = 4;
 const MOD_ALT_KEY: u32 = 0x0001;
 const MOD_CONTROL_KEY: u32 = 0x0002;
 const MOD_SHIFT_KEY: u32 = 0x0004;
 const VK_SPACE_KEY: u32 = 0x20;
+const VK_D_KEY: u32 = 0x44;
 const VK_M_KEY: u32 = 0x4D;
+const VK_V_KEY: u32 = 0x56;
 
 const HOTKEY_PRESETS: &[(&str, u32, u32)] = &[
     ("Ctrl+Alt+Space", MOD_CONTROL_KEY | MOD_ALT_KEY, VK_SPACE_KEY),
@@ -299,24 +305,36 @@ struct SttPreset {
 
 const STT_PRESETS: &[SttPreset] = &[
     SttPreset {
-        label: "Auto (key or Windows Offline)",
+        label: "Auto (key, ONNX, or Windows Offline)",
         spec: "",
     },
     SttPreset {
-        label: "Windows Offline (built-in, no key)",
-        spec: "windows-speech",
+        label: "Whisper Small · 249 MB · multilingual (ONNX)",
+        spec: "whisper:small",
     },
     SttPreset {
-        label: "Whisper Local (127.0.0.1:8178)",
-        spec: "whisper-local",
-    },
-    SttPreset {
-        label: "Parakeet v3 (on-device ONNX)",
+        label: "Parakeet v3 · 670 MB · fast EN/EU (ONNX)",
         spec: "parakeet:v3",
     },
     SttPreset {
-        label: "Whisper Small (on-device ONNX)",
-        spec: "whisper:small",
+        label: "Canary 180M Flash · 582 MB · EN/DE/ES/FR (ONNX)",
+        spec: "canary:180m-flash",
+    },
+    SttPreset {
+        label: "Whisper Turbo · 1.08 GB · best accuracy (ONNX)",
+        spec: "whisper:turbo",
+    },
+    SttPreset {
+        label: "Windows Offline · built-in · no download",
+        spec: "windows-speech",
+    },
+    SttPreset {
+        label: "Whisper Local · server 127.0.0.1:8178",
+        spec: "whisper-local",
+    },
+    SttPreset {
+        label: "Groq Whisper Large v3 Turbo (key)",
+        spec: "groq:whisper-large-v3-turbo",
     },
     SttPreset {
         label: "Google Gemini STT (key)",
@@ -370,7 +388,9 @@ enum UiUpdate {
     Log(String),
     Answer(String),
     Transcribed(String),
+    Dictated(String),
     SelectProvider(usize),
+    SttDownloadDone(String, Result<(), String>),
     TaskFinished {
         landed: bool,
         title: String,
@@ -396,6 +416,7 @@ struct Shared {
     running: AtomicBool,
     listening: AtomicBool,
     live_active: AtomicBool,
+    dictate_mode: AtomicBool,
     cancel: AtomicBool,
     drive_consented: AtomicBool,
     settings_open: AtomicBool,
@@ -403,6 +424,7 @@ struct Shared {
     auto_stop_mic: AtomicBool,
     confirmations: AtomicBool,
     live_captions: AtomicBool,
+    stt_downloading: AtomicBool,
     launch_at_login: AtomicBool,
     mode_idx: AtomicUsize,
     hotkey_idx: AtomicUsize,
@@ -436,6 +458,8 @@ struct Controls {
     captions_chk: HWND,
     stt_lbl: HWND,
     stt_cb: HWND,
+    stt_dl_btn: HWND,
+    vocab_btn: HWND,
     login_chk: HWND,
     hotkey_cb: HWND,
     stop_btn: HWND,
@@ -635,9 +659,14 @@ fn apply_hotkeys(hwnd: HWND, preset_idx: usize) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, ID_HOTKEY_SUMMON);
         let _ = UnregisterHotKey(hwnd, ID_HOTKEY_MIC);
+        let _ = UnregisterHotKey(hwnd, ID_HOTKEY_PASTE_LAST);
+        let _ = UnregisterHotKey(hwnd, ID_HOTKEY_DICTATE);
         let (_, mods, vk) = HOTKEY_PRESETS[preset_idx.min(HOTKEY_PRESETS.len() - 1)];
         let _ = RegisterHotKey(hwnd, ID_HOTKEY_SUMMON, mods, vk);
         let _ = RegisterHotKey(hwnd, ID_HOTKEY_MIC, MOD_CONTROL_KEY | MOD_SHIFT_KEY, VK_M_KEY);
+        // Hex-inspired direct dictate-at-cursor (Ctrl+Shift+D) & paste-last (Ctrl+Alt+V).
+        let _ = RegisterHotKey(hwnd, ID_HOTKEY_DICTATE, MOD_CONTROL_KEY | MOD_SHIFT_KEY, VK_D_KEY);
+        let _ = RegisterHotKey(hwnd, ID_HOTKEY_PASTE_LAST, MOD_CONTROL_KEY | MOD_ALT_KEY, VK_V_KEY);
     }
 }
 
@@ -1484,7 +1513,10 @@ fn run_task_worker(hwnd_raw: isize, shared: Arc<Shared>, req: RunRequest) {
                         && is_final
                         && let Some(dictated) = win::captions::parse_dictation_command(clean)
                     {
-                        win::captions::save_dictation(&dictated, &req.app);
+                        let refined = win::vocab::process_transcript(&dictated);
+                        if !refined.is_empty() {
+                            win::captions::save_dictation(&refined, &req.app);
+                        }
                     }
                 }
             }
@@ -1691,6 +1723,33 @@ fn on_apply_provider(c: &Controls) {
     });
 }
 
+fn on_dictate(c: &Controls) {
+    if c.shared.listening.load(Ordering::Relaxed) {
+        on_mic(c);
+        return;
+    }
+    let auto_stop = c.shared.auto_stop_mic.load(Ordering::Relaxed);
+    match win::voice::Recorder::start_with_vad(auto_stop) {
+        Ok(rec) => {
+            if let Ok(mut g) = c.shared.recorder.lock() {
+                *g = Some(rec);
+            }
+            c.shared.dictate_mode.store(true, Ordering::Relaxed);
+            c.shared.listening.store(true, Ordering::Relaxed);
+            win::captions::show("Dictate", "Listening...", true);
+            unsafe {
+                let _ = SetTimer(Some(c.hwnd), TIMER_MIC, 60, None);
+                let _ = InvalidateRect(Some(c.mic_btn), None, false);
+            }
+            append_log(
+                c.log_edit,
+                "dictate: listening (Ctrl+Shift+D or pause to insert at cursor).",
+            );
+        }
+        Err(e) => append_log(c.log_edit, &format!("dictate: mic error: {e}")),
+    }
+}
+
 fn on_mic(c: &Controls) {
     let prov_idx = unsafe { SendMessageW(c.prov_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     let provider_spec = PROVIDERS.get(prov_idx).map(|p| p.spec).unwrap_or("");
@@ -1731,6 +1790,7 @@ fn on_mic(c: &Controls) {
 
     if c.shared.listening.load(Ordering::Relaxed) {
         c.shared.listening.store(false, Ordering::Relaxed);
+        let was_dictate = c.shared.dictate_mode.swap(false, Ordering::Relaxed);
         let recorder = c.shared.recorder.lock().ok().and_then(|mut g| g.take());
         unsafe {
             let _ = KillTimer(Some(c.hwnd), TIMER_MIC);
@@ -1780,10 +1840,24 @@ fn on_mic(c: &Controls) {
                     post(hwnd_raw, &shared, UiUpdate::Status(StatusTone::Ready, "Ready".into()));
                 }
                 Ok(text) => {
-                    let cc_on = shared.live_captions.load(Ordering::Relaxed);
-                    win::captions::show("You", &text, cc_on);
-                    post(hwnd_raw, &shared, UiUpdate::Log(format!("mic: {text}")));
-                    post(hwnd_raw, &shared, UiUpdate::Transcribed(text));
+                    let processed = win::vocab::process_transcript(&text);
+                    if processed.trim().is_empty() {
+                        post(hwnd_raw, &shared, UiUpdate::Log("mic: nothing heard".into()));
+                        post(hwnd_raw, &shared, UiUpdate::Transcribed(String::new()));
+                        post(hwnd_raw, &shared, UiUpdate::Status(StatusTone::Ready, "Ready".into()));
+                    } else {
+                        let cc_on = shared.live_captions.load(Ordering::Relaxed);
+                        if was_dictate {
+                            win::captions::save_dictation(&processed, "cursor");
+                            win::captions::show("Dictated", &processed, cc_on);
+                            post(hwnd_raw, &shared, UiUpdate::Log(format!("dictated: {processed}")));
+                            post(hwnd_raw, &shared, UiUpdate::Dictated(processed));
+                        } else {
+                            win::captions::show("You", &processed, cc_on);
+                            post(hwnd_raw, &shared, UiUpdate::Log(format!("mic: {processed}")));
+                            post(hwnd_raw, &shared, UiUpdate::Transcribed(processed));
+                        }
+                    }
                 }
                 Err(e) => {
                     post(hwnd_raw, &shared, UiUpdate::Log(format!("voice: {e}")));
@@ -1940,6 +2014,77 @@ fn on_mic(c: &Controls) {
     }
 }
 
+fn on_open_vocab(c: &Controls) {
+    win::vocab::ensure_replacements_file();
+    let Some(path) = win::vocab::replacements_path() else {
+        append_log(c.log_edit, "vocab: LOCALAPPDATA is not set.");
+        return;
+    };
+    let op = wide("open");
+    let target = wide(&path.to_string_lossy());
+    unsafe {
+        let _ = ShellExecuteW(
+            c.hwnd,
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+    }
+    append_log(
+        c.log_edit,
+        &format!("vocab: opened {} (add wrong => right rules)", path.display()),
+    );
+}
+
+fn selected_stt_spec(c: &Controls) -> &'static str {
+    let idx = (unsafe { SendMessageW(c.stt_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize })
+        .min(STT_PRESETS.len() - 1);
+    STT_PRESETS[idx].spec
+}
+
+fn refresh_stt_download_btn(c: &Controls) {
+    let spec = selected_stt_spec(c);
+    let busy = c.shared.stt_downloading.load(Ordering::Relaxed);
+    let enable = !busy && win::setup::is_onnx_model_spec(spec) && !win::setup::is_onnx_model_installed(spec);
+    unsafe {
+        let _ = EnableWindow(c.stt_dl_btn, enable);
+        let _ = InvalidateRect(Some(c.stt_dl_btn), None, false);
+    }
+}
+
+fn on_download_stt(c: &Controls) {
+    let spec = selected_stt_spec(c);
+    if !win::setup::is_onnx_model_spec(spec) {
+        return;
+    }
+    if win::setup::is_onnx_model_installed(spec) {
+        append_log(c.log_edit, &format!("voice: {spec} is already downloaded and ready."));
+        refresh_stt_download_btn(c);
+        return;
+    }
+    if c.shared.stt_downloading.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    refresh_stt_download_btn(c);
+    let hwnd_raw = c.hwnd.0 as isize;
+    let shared = Arc::clone(&c.shared);
+    let spec_owned = spec.to_string();
+    post(
+        hwnd_raw,
+        &shared,
+        UiUpdate::Log(format!("voice: downloading {spec_owned} (SHA-256 verified)...")),
+    );
+    std::thread::spawn(move || {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let res = win::setup::install_speech_model(&exe, &spec_owned, |line| {
+            post(hwnd_raw, &shared, UiUpdate::Log(line));
+        });
+        post(hwnd_raw, &shared, UiUpdate::SttDownloadDone(spec_owned, res));
+    });
+}
+
 fn toggle_settings_controls(c: &Controls, open: bool) {
     let show = if open { SW_SHOW } else { SW_HIDE };
     unsafe {
@@ -1958,6 +2103,8 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
             c.captions_chk,
             c.stt_lbl,
             c.stt_cb,
+            c.stt_dl_btn,
+            c.vocab_btn,
             c.login_chk,
             c.hotkey_cb,
         ] {
@@ -1972,7 +2119,7 @@ fn toggle_settings_controls(c: &Controls, open: bool) {
 }
 
 fn settings_open_height(open: bool) -> i32 {
-    if open { 184 } else { 0 }
+    if open { 192 } else { 0 }
 }
 
 fn layout(c: &Controls, w: i32, h: i32) {
@@ -2045,10 +2192,21 @@ fn layout(c: &Controls, w: i32, h: i32) {
             let _ = MoveWindow(c.confirm_chk, pad + s(10), row4 + s(2), s(185), s(22), true);
             let _ = MoveWindow(c.captions_chk, pad + s(202), row4 + s(2), s(130), s(22), true);
 
-            let row5 = sy + s(146);
+            let row5 = sy + s(150);
             let _ = MoveWindow(c.stt_lbl, pad + s(10), row5 + s(5), s(44), s(18), true);
-            let stt_w = (inner_w - s(66)).max(s(140));
-            let _ = MoveWindow(c.stt_cb, pad + s(56), row5 + s(1), stt_w, s(200), true);
+            let vocab_w = s(52);
+            let dl_w = s(78);
+            let stt_w = (inner_w - s(66) - dl_w - vocab_w - s(16)).max(s(120));
+            let _ = MoveWindow(c.stt_cb, pad + s(56), row5 + s(1), stt_w, s(220), true);
+            let _ = MoveWindow(
+                c.stt_dl_btn,
+                pad + inner_w - vocab_w - dl_w - s(16),
+                row5,
+                dl_w,
+                s(26),
+                true,
+            );
+            let _ = MoveWindow(c.vocab_btn, pad + inner_w - vocab_w - s(10), row5, vocab_w, s(26), true);
         }
 
         let act_top = s(198) + if settings_open { settings_h + s(10) } else { 0 };
@@ -2359,7 +2517,7 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
                     DT_CENTER_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
                 );
             }
-            ID_APPLY => {
+            ID_APPLY | ID_VOCAB => {
                 let outer = CreateSolidBrush(COL_SUNKEN);
                 FillRect(dis.hdc, &r, outer);
                 let _ = DeleteObject(outer.into());
@@ -2370,12 +2528,47 @@ fn draw_owner_button(dis: &DrawItemStruct, c: &Controls) {
                     if pressed { COL_HAIRLINE } else { COL_SURFACE },
                     Some(COL_HAIRLINE_STRONG),
                 );
+                let lbl = if id == ID_VOCAB { "Vocab" } else { "Apply" };
                 draw_text_line(
                     dis.hdc,
-                    "Apply",
+                    lbl,
                     r,
                     c.font_label,
                     COL_INK,
+                    DT_CENTER_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
+                );
+            }
+            ID_STT_DOWNLOAD => {
+                let outer = CreateSolidBrush(COL_SUNKEN);
+                FillRect(dis.hdc, &r, outer);
+                let _ = DeleteObject(outer.into());
+                let spec = selected_stt_spec(c);
+                let is_onnx = win::setup::is_onnx_model_spec(spec);
+                let ready = is_onnx && win::setup::is_onnx_model_installed(spec);
+                let busy = c.shared.stt_downloading.load(Ordering::Relaxed);
+                let (bg, border, fg, lbl) = if busy {
+                    (COL_CANOPY_SOFT, Some(COL_CANOPY), COL_CANOPY_DEEP, "Saving...")
+                } else if ready {
+                    (rgb(232, 248, 241), Some(COL_LANDED), rgb(18, 114, 76), "Ready")
+                } else if is_onnx {
+                    (
+                        if pressed { COL_CANOPY_DEEP } else { COL_CANOPY },
+                        None,
+                        COL_SURFACE,
+                        "Download",
+                    )
+                } else if spec.is_empty() || spec == win::voice::WINDOWS_SPEECH_SPEC || spec == "whisper-local" {
+                    (COL_SURFACE, Some(COL_HAIRLINE_STRONG), COL_INK3, "Local")
+                } else {
+                    (COL_SURFACE, Some(COL_HAIRLINE_STRONG), COL_INK3, "Cloud")
+                };
+                fill_round_rect(dis.hdc, r, s(10), bg, border);
+                draw_text_line(
+                    dis.hdc,
+                    lbl,
+                    r,
+                    c.font_caption,
+                    fg,
                     DT_CENTER_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
                 );
             }
@@ -2491,7 +2684,7 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             FillRect(hdc, &rc, c.brush_surface);
         }
 
-        // 1. Header: DropMark + "Ashborn" + status dot/word
+        // 1. Header: DropMark + "Ashborn" + subtle version tag + status pill
         draw_drop_mark(hdc, pad, s(15), s(18));
         draw_text_line(
             hdc,
@@ -2499,11 +2692,24 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             RECT {
                 left: pad + s(24),
                 top: s(13),
-                right: s(170),
+                right: pad + s(96),
                 bottom: s(37),
             },
             c.font_headline,
             COL_INK,
+            DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
+        );
+        draw_text_line(
+            hdc,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            RECT {
+                left: pad + s(96),
+                top: s(15),
+                right: s(170),
+                bottom: s(36),
+            },
+            c.font_mono,
+            COL_INK3,
             DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL,
         );
 
@@ -2617,7 +2823,7 @@ fn paint_window(hwnd: HWND, c: &Controls) {
         );
         draw_text_line(
             hdc,
-            "to stop",
+            "to stop · Ctrl+Shift+D dictate · Ctrl+Alt+V last",
             RECT {
                 left: kx2 + s(6),
                 top: hint_y,
@@ -2658,7 +2864,7 @@ fn paint_window(hwnd: HWND, c: &Controls) {
             DT_LEFT_VAL | DT_VCENTER_VAL | DT_SINGLELINE_VAL | DT_END_ELLIPSIS_VAL,
         );
 
-        // 5. Optional Settings sunken card
+        // 5. Optional Settings sunken card with crisp internal section dividers
         if settings_open {
             fill_round_rect(
                 hdc,
@@ -2672,6 +2878,8 @@ fn paint_window(hwnd: HWND, c: &Controls) {
                 COL_SUNKEN,
                 Some(COL_HAIRLINE),
             );
+            draw_hairline(hdc, pad + s(10), w - pad - s(10), s(200) + s(71));
+            draw_hairline(hdc, pad + s(10), w - pad - s(10), s(200) + s(142));
         }
 
         // 6. Divider + Activity / Now section
@@ -3019,6 +3227,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
                     ID_APPLY => on_apply_provider(c),
+                    ID_STT_DOWNLOAD => on_download_stt(c),
+                    ID_VOCAB => on_open_vocab(c),
                     ID_CLEAR => set_text(c.log_edit, ""),
                     ID_COPY_ANS => {
                         if let Some(txt) = c.shared.answer.lock().ok().and_then(|g| g.clone()) {
@@ -3075,7 +3285,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
                     ID_MUTE | ID_AUTOSTOP | ID_CONFIRMATIONS | ID_CAPTIONS => save_ui_settings(c),
-                    ID_STT if code == CBN_SELCHANGE => save_ui_settings(c),
+                    ID_STT if code == CBN_SELCHANGE => {
+                        save_ui_settings(c);
+                        refresh_stt_download_btn(c);
+                    }
                     ID_LOGIN => {
                         let checked =
                             unsafe { SendMessageW(c.login_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 }
@@ -3156,6 +3369,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 on_run(c);
                             }
                         }
+                        UiUpdate::Dictated(text) => {
+                            unsafe {
+                                let _ = EnableWindow(c.mic_btn, true);
+                                let _ = InvalidateRect(Some(c.mic_btn), None, false);
+                            }
+                            if !text.trim().is_empty() {
+                                copy_to_clipboard(hwnd, &text);
+                                let txt = text.clone();
+                                std::thread::spawn(move || {
+                                    // Brief settle so any modifier keys from Ctrl+Shift+D are released.
+                                    std::thread::sleep(std::time::Duration::from_millis(80));
+                                    let _ = win::input::type_unicode_global(&txt);
+                                });
+                            }
+                            if let Ok(mut st) = c.shared.status.lock() {
+                                *st = (StatusTone::Ready, "Ready".into());
+                            }
+                            repaint = true;
+                        }
                         UiUpdate::SelectProvider(idx) => {
                             if idx < PROVIDERS.len() {
                                 unsafe {
@@ -3166,6 +3398,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                     let _ = win::settings::save(&s);
                                 }
                             }
+                        }
+                        UiUpdate::SttDownloadDone(spec, res) => {
+                            c.shared.stt_downloading.store(false, Ordering::Relaxed);
+                            match res {
+                                Ok(()) => append_log(c.log_edit, &format!("voice: {spec} ready — works offline now!")),
+                                Err(e) => append_log(c.log_edit, &format!("voice: {spec} download failed ({e})")),
+                            }
+                            refresh_stt_download_btn(c);
                         }
                         UiUpdate::TaskFinished {
                             landed,
@@ -3213,6 +3453,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     ID_HOTKEY_MIC => {
                         summon_window(hwnd);
                         on_mic(c);
+                    }
+                    ID_HOTKEY_DICTATE => on_dictate(c),
+                    ID_HOTKEY_PASTE_LAST => {
+                        let cc_on = c.shared.live_captions.load(Ordering::Relaxed);
+                        if let Some(entry) = win::captions::load_dictations(1).into_iter().next() {
+                            copy_to_clipboard(hwnd, &entry.text);
+                            win::captions::show("Copied", &entry.text, cc_on);
+                            append_log(
+                                c.log_edit,
+                                "paste-last: copied most recent dictation (press Ctrl+V to paste).",
+                            );
+                        } else {
+                            append_log(c.log_edit, "paste-last: no saved dictations yet.");
+                        }
                     }
                     _ => {}
                 }
@@ -3721,6 +3975,26 @@ fn run_inner() -> Result<(), String> {
     unsafe {
         SendMessageW(stt_cb, CB_SETCURSEL, Some(WPARAM(init_stt)), Some(LPARAM(0)));
     }
+    let stt_dl_btn = child(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Download",
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        ID_STT_DOWNLOAD,
+        font_caption,
+    )
+    .map_err(c_err)?;
+    let vocab_btn = child(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Vocab",
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        ID_VOCAB,
+        font_caption,
+    )
+    .map_err(c_err)?;
     let login_chk = child(
         hwnd,
         instance,
@@ -3916,6 +4190,7 @@ fn run_inner() -> Result<(), String> {
         running: AtomicBool::new(false),
         listening: AtomicBool::new(false),
         live_active: AtomicBool::new(false),
+        dictate_mode: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
         drive_consented: AtomicBool::new(drive_consented),
         settings_open: AtomicBool::new(open_settings_by_default),
@@ -3923,6 +4198,7 @@ fn run_inner() -> Result<(), String> {
         auto_stop_mic: AtomicBool::new(init_autostop),
         confirmations: AtomicBool::new(init_confirmations),
         live_captions: AtomicBool::new(init_captions),
+        stt_downloading: AtomicBool::new(false),
         launch_at_login: AtomicBool::new(init_login),
         mode_idx: AtomicUsize::new(init_mode),
         hotkey_idx: AtomicUsize::new(init_hotkey),
@@ -3956,6 +4232,8 @@ fn run_inner() -> Result<(), String> {
         captions_chk,
         stt_lbl,
         stt_cb,
+        stt_dl_btn,
+        vocab_btn,
         login_chk,
         hotkey_cb,
         stop_btn,
@@ -3983,6 +4261,7 @@ fn run_inner() -> Result<(), String> {
     if !open_settings_by_default {
         toggle_settings_controls(&ctrls, false);
     }
+    refresh_stt_download_btn(&ctrls);
     let mut rc = RECT::default();
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
         layout(&ctrls, rc.right - rc.left, rc.bottom - rc.top);
@@ -3998,7 +4277,7 @@ fn run_inner() -> Result<(), String> {
     append_log(
         log_edit,
         &format!(
-            "Welcome to Ashborn — {} to summon, Ctrl+Shift+M for mic (hands-free VAD enabled).",
+            "Welcome to Ashborn — {} summon, Ctrl+Shift+M voice task, Ctrl+Shift+D dictate at cursor, Ctrl+Alt+V copy last.",
             HOTKEY_PRESETS[init_hotkey].0
         ),
     );
@@ -4014,6 +4293,7 @@ fn run_inner() -> Result<(), String> {
     }
 
     let _ = win::setup::ensure_data_dir();
+    win::vocab::ensure_replacements_file();
     let bg_hwnd = hwnd.0 as isize;
     let bg_shared = Arc::clone(&shared);
     let auto_detect_local = open_settings_by_default;

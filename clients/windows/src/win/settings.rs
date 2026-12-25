@@ -156,7 +156,7 @@ impl Default for Settings {
             drive_consented: false,
             muted: false,
             auto_stop_mic: true,
-            confirmations: true,
+            confirmations: false,
             live_captions: true,
             launch_at_login: false,
             onboarding_done: false,
@@ -833,6 +833,7 @@ mod tests {
 
         let mut secret = "super-secret".to_string();
         zeroize_string(&mut secret);
+        assert!(!Settings::default().confirmations);
         assert!(secret.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
