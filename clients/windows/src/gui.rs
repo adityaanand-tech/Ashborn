@@ -1904,7 +1904,11 @@ fn on_mic(c: &Controls) {
 
     // Full-duplex Live Voice mode (direct 24 kHz PCM16 WebSocket streaming to src/ashborn/live/,
     // zero .wav file, zero STT subprocess). Set ASHBORN_LIVE=0 to force push-to-talk.
-    let live_enabled = std::env::var("ASHBORN_LIVE").as_deref() != Ok("0");
+    // Whenever the user picks an explicit STT backend in Settings -> Voice (such as
+    // whisper:small, parakeet:v3, windows-speech, or whisper-local), use push-to-talk
+    // with that model instead — otherwise the brain refuses live.start when stt is local
+    // and the mic sits listening with no response.
+    let live_enabled = std::env::var("ASHBORN_LIVE").as_deref() != Ok("0") && stt_pref.trim().is_empty();
     if live_enabled
         && !c.shared.running.load(Ordering::Relaxed)
         && win::voice::has_live_provider(provider_spec, &api_key, &saved_lookup)
@@ -1929,7 +1933,15 @@ fn on_mic(c: &Controls) {
         match win::voice::Recorder::start_streaming(tx, agent_speaking, Some(on_barge_in)) {
             Ok(rec) => {
                 let app = get_text(c.app_edit).trim().to_string();
-                let live_provider = (provider_spec == "fake:demo").then(|| "fake:demo".to_string());
+                let live_provider = if provider_spec == "fake:demo" {
+                    Some("fake:demo".to_string())
+                } else if provider_spec.starts_with("openai:") {
+                    Some("openai-realtime:gpt-realtime".to_string())
+                } else if provider_spec.starts_with("qwen:") {
+                    Some(provider_spec.to_string())
+                } else {
+                    None
+                };
                 if let Ok(mut g) = c.shared.recorder.lock() {
                     *g = Some(rec);
                 }
